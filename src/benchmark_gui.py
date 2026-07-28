@@ -21,7 +21,12 @@ from PyQt6.QtWidgets import (
     QDialog
 )
 
-from benchmark import LLMBenchmark, get_app_path
+from benchmark import (
+    EXTENDED_METRIC_FIELDS,
+    LLMBenchmark,
+    extended_metrics_payload,
+    get_app_path,
+)
 from logger_config import configure_root_logger
 
 logger = logging.getLogger(__name__)
@@ -143,6 +148,17 @@ class BenchmarkWorker(QThread):
                 'par_so': None,
                 'throughput_no_so': None,
                 'throughput_so': None,
+                'ttft_short': None,
+                'ttft_prompt': None,
+                'prefill_tps': None,
+                'gen_tps': None,
+                'decode_tps': None,
+                'prefix_cache_status': '',
+                'prefix_cache_hit': False,
+                'prefix_cache_gain': None,
+                'prefix_cache_from_tokens': 0,
+                'latency_stats': None,
+                'prefix_points': [],
             }
 
             if self.config.get('run_seq_no_so', True):
@@ -180,6 +196,37 @@ class BenchmarkWorker(QThread):
                 ))
                 results['par_so'] = par_so_result['avg_speed']
                 results['throughput_so'] = par_so_result['throughput'] if run_throughput else 0.0
+
+            if self.config.get('run_latency', False):
+                self.progress.emit("Запуск теста латентности (TTFT, prefill, генерация)...")
+                stats = benchmark.run_latency(
+                    num_runs=self.config['runs'],
+                    long_tokens=self.config.get('long_tokens', 300)
+                )
+                results['latency_stats'] = stats
+                results['ttft_short'] = stats['ttft_short'].median or None
+                results['ttft_prompt'] = stats['ttft_prompt'].median or None
+                results['prefill_tps'] = stats['prefill_tps'].median or None
+                results['gen_tps'] = stats['gen_tps'].median or None
+                results['decode_tps'] = stats['decode_tps'].median or None
+
+            if self.config.get('run_prefix_cache', False):
+                self.progress.emit("Запуск теста кэша префикса...")
+                prefix = benchmark.run_prefix_cache(progress=self.progress.emit)
+                results['prefix_points'] = prefix.points
+                if not prefix.supported:
+                    results['prefix_cache_status'] = "не поддерживается движком"
+                elif prefix.detected:
+                    results['prefix_cache_hit'] = True
+                    results['prefix_cache_gain'] = prefix.gain
+                    results['prefix_cache_from_tokens'] = prefix.hit_from_tokens
+                    results['prefix_cache_status'] = f"да, с {prefix.hit_from_tokens} ток."
+                else:
+                    results['prefix_cache_status'] = "нет"
+                    results['prefix_cache_gain'] = prefix.gain
+                if prefix.supported and not results['prefill_tps']:
+                    # Тест латентности не запускали — prefill известен из холодных замеров кэша
+                    results['prefill_tps'] = prefix.prefill_tps or None
 
             logger.info("=" * 80)
             logger.info("БЕНЧМАРК ЗАВЕРШЁН УСПЕШНО")
@@ -350,6 +397,14 @@ class MainWindow(QMainWindow):
         self.runs_spin.setMinimumWidth(100)
         optional_form.addRow("Количество замеров:", self.runs_spin)
 
+        # Потолок токенов в длинном прогоне: фиксированная длина ответа делает
+        # скорость генерации сопоставимой между конфигурациями
+        self.long_tokens_spin = QSpinBox()
+        self.long_tokens_spin.setRange(50, 4096)
+        self.long_tokens_spin.setValue(300)
+        self.long_tokens_spin.setMinimumWidth(100)
+        optional_form.addRow("Токенов в длинном прогоне:", self.long_tokens_spin)
+
         # Запуск в Docker
         self.docker_checkbox = QCheckBox()
         optional_form.addRow("Запуск в Docker:", self.docker_checkbox)
@@ -377,6 +432,22 @@ class MainWindow(QMainWindow):
         self.test_throughput_cb = QCheckBox("Пропускная способность (рассчитывается из параллельных тестов)")
         self.test_throughput_cb.setChecked(False)
         tests_layout.addWidget(self.test_throughput_cb)
+
+        self.test_latency_cb = QCheckBox("Латентность: TTFT, prefill, скорость генерации")
+        self.test_latency_cb.setToolTip(
+            "Стриминговый замер: время до первого токена на коротком и длинном промпте, "
+            "скорость обработки входа и скорость генерации"
+        )
+        self.test_latency_cb.setChecked(True)
+        tests_layout.addWidget(self.test_latency_cb)
+
+        self.test_prefix_cache_cb = QCheckBox("Кэш префикса (нужен OpenAI-совместимый /v1)")
+        self.test_prefix_cache_cb.setToolTip(
+            "Проверяет, переиспользует ли движок KV общего начала промпта. "
+            "Ollama по нативному API тест не поддерживает"
+        )
+        self.test_prefix_cache_cb.setChecked(False)
+        tests_layout.addWidget(self.test_prefix_cache_cb)
 
         # Кнопка запуска
         self.start_button = QPushButton("Запустить бенчмарк")
@@ -462,15 +533,18 @@ class MainWindow(QMainWindow):
 
         # Таблица результатов
         self.results_table = QTableWidget()
-        self.results_table.setColumnCount(8)
+        self.results_table.setColumnCount(4)
         self.results_table.setHorizontalHeaderLabels([
-            "Параметр", "Значение", "Ед.изм.", "", "", "", "", ""
+            "Параметр", "Значение", "Ед.изм.", "Разброс / примечание"
         ])
 
         header = self.results_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.results_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.results_table.verticalHeader().setVisible(False)
 
         results_layout.addWidget(QLabel("Результаты бенчмарка:"))
         results_layout.addWidget(self.results_table)
@@ -497,24 +571,11 @@ class MainWindow(QMainWindow):
         history_layout = QVBoxLayout(history_widget)
 
         # Таблица истории результатов
+        # Заголовки берём из CSV_HEADER — история читается по позиции колонок,
+        # и расхождение подписей с файлом означало бы сдвиг данных
         self.history_table = QTableWidget()
-        self.history_table.setColumnCount(14)
-        self.history_table.setHorizontalHeaderLabels([
-            "Дата и время",
-            "Описание",
-            "Модель",
-            "Инференс",
-            "Параметры запуска",
-            "GPU кол-во",
-            "GPU модели",
-            "Параллельных",
-            "Послед. без SO",
-            "Послед. с SO",
-            "Паралл. без SO",
-            "Паралл. с SO",
-            "Пропуск. без SO",
-            "Пропуск. с SO"
-        ])
+        self.history_table.setColumnCount(len(LLMBenchmark.CSV_HEADER))
+        self.history_table.setHorizontalHeaderLabels(LLMBenchmark.CSV_HEADER)
 
         # Настройка режимов изменения размера колонок
         header = self.history_table.horizontalHeader()
@@ -523,7 +584,7 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)  # Модель
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)  # Инференс
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)  # Параметры запуска
-        for i in range(5, 14):
+        for i in range(5, len(LLMBenchmark.CSV_HEADER)):
             header.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
 
         self.history_table.setAlternatingRowColors(True)
@@ -839,6 +900,7 @@ class MainWindow(QMainWindow):
             'description': self.description_edit.text(),
             'parallel': self.parallel_spin.value(),
             'runs': self.runs_spin.value(),
+            'long_tokens': self.long_tokens_spin.value(),
             'inference_version': inference_version_name,
             'inference_version_id': inference_version_id,  # ID версии инференса
             'is_docker': self.docker_checkbox.isChecked(),
@@ -847,6 +909,8 @@ class MainWindow(QMainWindow):
             'run_par_no_so': self.test_par_no_so_cb.isChecked(),
             'run_par_so': self.test_par_so_cb.isChecked(),
             'run_throughput': self.test_throughput_cb.isChecked(),
+            'run_latency': self.test_latency_cb.isChecked(),
+            'run_prefix_cache': self.test_prefix_cache_cb.isChecked(),
         }
 
         # Проверяем обязательные поля
@@ -856,7 +920,8 @@ class MainWindow(QMainWindow):
 
         # Проверяем, что выбран хотя бы один тест
         if not any([config['run_seq_no_so'], config['run_seq_so'],
-                     config['run_par_no_so'], config['run_par_so']]):
+                     config['run_par_no_so'], config['run_par_so'],
+                     config['run_latency'], config['run_prefix_cache']]):
             QMessageBox.warning(self, "Ошибка", "Выберите хотя бы один тест для запуска")
             return
 
@@ -920,24 +985,58 @@ class MainWindow(QMainWindow):
 
     def update_results_table(self, results):
         """Обновляет таблицу результатов"""
-        self.results_table.setRowCount(6)
 
-        def fmt(val):
-            return f"{val:.2f}" if val is not None else "—"
+        def fmt(val, digits=2):
+            return f"{val:.{digits}f}" if val is not None else "—"
+
+        def spread(key, digits=2):
+            """Разброс замера: медиана в колонке значения, здесь — границы"""
+            stats = (results.get('latency_stats') or {}).get(key)
+            if not stats or not stats.count:
+                return ""
+            return (f"мин {stats.minimum:.{digits}f}, макс {stats.maximum:.{digits}f}, "
+                    f"p95 {stats.p95:.{digits}f} — по {stats.count} замерам")
 
         rows = [
-            ("Последовательный без SO", fmt(results['seq_no_so']), "ток/сек"),
-            ("Последовательный с SO", fmt(results['seq_so']), "ток/сек"),
-            ("Параллельный без SO", fmt(results['par_no_so']), "ток/сек"),
-            ("Параллельный с SO", fmt(results['par_so']), "ток/сек"),
-            ("Пропускная без SO", fmt(results['throughput_no_so']), "ток/сек"),
-            ("Пропускная с SO", fmt(results['throughput_so']), "ток/сек"),
+            ("Последовательный без SO", fmt(results['seq_no_so']), "ток/сек", ""),
+            ("Последовательный с SO", fmt(results['seq_so']), "ток/сек", ""),
+            ("Параллельный без SO", fmt(results['par_no_so']), "ток/сек", ""),
+            ("Параллельный с SO", fmt(results['par_so']), "ток/сек", ""),
+            ("Пропускная без SO", fmt(results['throughput_no_so']), "ток/сек", ""),
+            ("Пропускная с SO", fmt(results['throughput_so']), "ток/сек", ""),
         ]
 
-        for i, (param, value, unit) in enumerate(rows):
+        if results.get('latency_stats'):
+            rows += [
+                ("TTFT, короткий промпт", fmt(results['ttft_short'], 3), "сек",
+                 spread('ttft_short', 3)),
+                ("TTFT, деловой промпт (~700 ток.)", fmt(results['ttft_prompt'], 3), "сек",
+                 spread('ttft_prompt', 3)),
+                ("Prefill (обработка входа)", fmt(results['prefill_tps'], 0), "ток/сек",
+                 spread('prefill_tps', 0)),
+                ("Генерация (от начала запроса)", fmt(results['gen_tps']), "ток/сек",
+                 spread('gen_tps')),
+                ("Декодирование (после TTFT)", fmt(results['decode_tps']), "ток/сек",
+                 spread('decode_tps') or "движок отдаёт ответ пачками — замер пропущен"),
+            ]
+
+        if results.get('prefix_cache_status'):
+            points = results.get('prefix_points') or []
+            note = ", ".join(
+                f"{p.prompt_tokens} ток. → {p.gain:.1f}x" for p in points
+            )
+            rows.append(("Кэш префикса", results['prefix_cache_status'], "",
+                         note or "нет данных по точкам"))
+            if results.get('prefix_cache_gain'):
+                rows.append(("Выигрыш кэша по TTFT", fmt(results['prefix_cache_gain'], 1), "раз",
+                             "медиана по точкам длины промпта"))
+
+        self.results_table.setRowCount(len(rows))
+        for i, (param, value, unit, note) in enumerate(rows):
             self.results_table.setItem(i, 0, QTableWidgetItem(param))
             self.results_table.setItem(i, 1, QTableWidgetItem(value))
             self.results_table.setItem(i, 2, QTableWidgetItem(unit))
+            self.results_table.setItem(i, 3, QTableWidgetItem(note))
 
     def save_results_to_csv(self):
         """Сохраняет результаты в CSV файл"""
@@ -961,21 +1060,9 @@ class MainWindow(QMainWindow):
                 is_docker=self.current_config.get('is_docker', False)
             )
 
-            # Формируем результаты в нужном формате (None → 0.0 для CSV)
-            def val(v):
-                return v if v is not None else 0.0
-
-            results = {
-                'seq_no_so': val(self.current_results['seq_no_so']),
-                'seq_so': val(self.current_results['seq_so']),
-                'par_no_so': val(self.current_results['par_no_so']),
-                'par_so': val(self.current_results['par_so']),
-                'throughput_no_so': val(self.current_results['throughput_no_so']),
-                'throughput_so': val(self.current_results['throughput_so']),
-            }
-
-            # Сохраняем в CSV
-            benchmark._save_to_csv(results)
+            # Пропущенные тесты уходят в CSV пустой ячейкой, а не нулём:
+            # ноль читался бы как «померили и получилось ноль»
+            benchmark._save_to_csv(self.current_results)
 
             csv_path = benchmark.CSV_FILE
             self.status_bar.showMessage(f"Результаты сохранены в {csv_path}")
@@ -1054,11 +1141,19 @@ class MainWindow(QMainWindow):
                 "throughput_no_so": round(self.current_results['throughput_no_so'] or 0, 2),
                 "throughput_with_so": round(self.current_results['throughput_so'] or 0, 2),
             }
+            payload.update(extended_metrics_payload(self.current_results))
 
             logger.debug("Отправка результатов: %s", payload)
 
             # Отправляем результаты
             created_id = self.api_manager.create_entry("results/", payload)
+
+            if not created_id and any(f in payload for f in EXTENDED_METRIC_FIELDS):
+                # Портал ещё не знает про метрики латентности — отправляем прежний набор
+                logger.warning("Повторная отправка без новых метрик")
+                self.status_bar.showMessage("Портал не принял новые метрики, отправляю базовые...")
+                payload = {k: v for k, v in payload.items() if k not in EXTENDED_METRIC_FIELDS}
+                created_id = self.api_manager.create_entry("results/", payload)
 
             if created_id:
                 logger.info("Результаты успешно отправлены с ID: %s", created_id)
@@ -1095,6 +1190,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("run_par_no_so", self.test_par_no_so_cb.isChecked())
         self.settings.setValue("run_par_so", self.test_par_so_cb.isChecked())
         self.settings.setValue("run_throughput", self.test_throughput_cb.isChecked())
+        self.settings.setValue("run_latency", self.test_latency_cb.isChecked())
+        self.settings.setValue("run_prefix_cache", self.test_prefix_cache_cb.isChecked())
+        self.settings.setValue("long_tokens", self.long_tokens_spin.value())
 
         # Сохраняем данные таблицы GPU
         gpu_data = []
@@ -1166,6 +1264,12 @@ class MainWindow(QMainWindow):
             self.test_par_so_cb.setChecked(self.settings.value("run_par_so", type=bool))
         if self.settings.contains("run_throughput"):
             self.test_throughput_cb.setChecked(self.settings.value("run_throughput", type=bool))
+        if self.settings.contains("run_latency"):
+            self.test_latency_cb.setChecked(self.settings.value("run_latency", type=bool))
+        if self.settings.contains("run_prefix_cache"):
+            self.test_prefix_cache_cb.setChecked(self.settings.value("run_prefix_cache", type=bool))
+        if self.settings.contains("long_tokens"):
+            self.long_tokens_spin.setValue(int(self.settings.value("long_tokens")))
 
         # Загружаем данные таблицы GPU
         if self.settings.contains("gpu_data"):
@@ -1426,16 +1530,14 @@ class MainWindow(QMainWindow):
             return
 
         # Названия параметров и индексы метрик
-        param_labels = [
-            "Дата и время", "Описание", "Модель", "Инференс",
-            "Параметры запуска", "GPU кол-во", "GPU модели", "Параллельных"
-        ]
-        metric_labels = [
-            "Послед. без SO", "Послед. с SO",
-            "Паралл. без SO", "Паралл. с SO",
-            "Пропуск. без SO", "Пропуск. с SO"
-        ]
-        metric_cols = list(range(8, 14))  # колонки 8-13 в таблице истории
+        param_labels = LLMBenchmark.CSV_HEADER[:8]
+        metric_labels = LLMBenchmark.CSV_HEADER[8:]
+        metric_cols = list(range(8, len(LLMBenchmark.CSV_HEADER)))
+
+        # У TTFT лучше меньшее значение, у скоростей — большее.
+        # «Кэш префикса» — текстовая колонка, её не сравниваем числом
+        lower_is_better = {14, 15}
+        text_cols = {19}
 
         # Собираем данные
         runs_data = []
@@ -1446,19 +1548,21 @@ class MainWindow(QMainWindow):
                 cells.append(item.text() if item else "")
             runs_data.append(cells)
 
-        # Находим лучшие значения по каждой метрике (максимум, пропуская нули)
+        # Находим лучшие значения по каждой метрике, пропуская нули и пустые ячейки
         best_values = {}
         for col_idx in metric_cols:
+            if col_idx in text_cols:
+                continue
             values = []
             for run in runs_data:
                 try:
                     val = float(run[col_idx].replace(",", "."))
                 except (ValueError, IndexError):
-                    val = 0.0
-                values.append(val)
-            max_val = max(values)
-            if max_val > 0:
-                best_values[col_idx] = max_val
+                    continue
+                if val > 0:
+                    values.append(val)
+            if values:
+                best_values[col_idx] = min(values) if col_idx in lower_is_better else max(values)
 
         # Создаём диалог
         dialog = QDialog(self)
@@ -1543,12 +1647,14 @@ class MainWindow(QMainWindow):
         gpu_count = cell(5)
         gpu_models = cell(6)
         parallel = cell(7)
-        seq_no_so = cell(8)
-        seq_so = cell(9)
-        par_no_so = cell(10)
-        par_so = cell(11)
-        throughput_no_so = cell(12)
-        throughput_so = cell(13)
+
+        # Метрики выводим по CSV_HEADER: у старых записей часть колонок пустая,
+        # такие строки просто пропускаем
+        metric_lines = []
+        for col in range(8, len(LLMBenchmark.CSV_HEADER)):
+            value = cell(col)
+            if value:
+                metric_lines.append(f"{LLMBenchmark.CSV_HEADER[col]}:  {value}")
 
         detail_text = (
             f"Дата и время:  {date_time}\n"
@@ -1562,14 +1668,9 @@ class MainWindow(QMainWindow):
             f"Параллельных запросов:  {parallel}\n"
             f"\n"
             f"{'─' * 40}\n"
-            f"Результаты (ток/сек):\n"
+            f"Результаты:\n"
             f"{'─' * 40}\n"
-            f"Послед. без SO:   {seq_no_so}\n"
-            f"Послед. с SO:     {seq_so}\n"
-            f"Паралл. без SO:   {par_no_so}\n"
-            f"Паралл. с SO:     {par_so}\n"
-            f"Пропуск. без SO:  {throughput_no_so}\n"
-            f"Пропуск. с SO:    {throughput_so}\n"
+            + "\n".join(metric_lines) + "\n"
         )
 
         dialog = QDialog(self)

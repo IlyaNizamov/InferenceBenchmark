@@ -18,9 +18,61 @@ from pathlib import Path
 from langchain_openai import ChatOpenAI
 from langchain_ollama import ChatOllama
 
-from prompts import TEST_CASES, TestCase
+from metrics import Stats
+from prefix_cache import PrefixCacheResult, PrefixCacheTester
+from prompts import (
+    LONG_GENERATION_PROMPT,
+    LONG_PROMPT_CASE,
+    SHORT_QUESTIONS,
+    TEST_CASES,
+    TestCase,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _fmt_optional(value: Optional[float], digits: int = 2) -> str:
+    """Число или прочерк — часть замеров не состоится на любом движке"""
+    return f"{value:.{digits}f}" if value is not None else "—"
+
+
+# Метрики латентности и кэша префикса, которых не было в первых версиях портала.
+# Сервер их пока не хранит, поэтому отправка устроена так: сначала полный payload,
+# при отказе — прежний набор полей (см. post_results_payload).
+EXTENDED_METRIC_FIELDS = (
+    'ttft_short',
+    'ttft_prompt',
+    'prefill_tps',
+    'generation_tps',
+    'decode_tps',
+    'prefix_cache_hit',
+    'prefix_cache_gain',
+    'prefix_cache_from_tokens',
+)
+
+
+def extended_metrics_payload(results: Dict) -> Dict:
+    """Собирает новые метрики для отправки на портал, пропуская незапущенные тесты"""
+    mapping = {
+        'ttft_short': ('ttft_short', 3),
+        'ttft_prompt': ('ttft_prompt', 3),
+        'prefill_tps': ('prefill_tps', 1),
+        'generation_tps': ('gen_tps', 2),
+        'decode_tps': ('decode_tps', 2),
+    }
+
+    payload = {}
+    for field, (key, digits) in mapping.items():
+        value = results.get(key)
+        if value:
+            payload[field] = round(value, digits)
+
+    if results.get('prefix_cache_status'):
+        payload['prefix_cache_hit'] = bool(results.get('prefix_cache_hit'))
+        payload['prefix_cache_gain'] = round(results.get('prefix_cache_gain') or 0, 2)
+        payload['prefix_cache_from_tokens'] = int(results.get('prefix_cache_from_tokens') or 0)
+
+    return payload
 
 
 def get_app_path() -> Path:
@@ -43,6 +95,32 @@ class LLMBenchmark:
     CSV_FILE = get_app_path() / "benchmark_results.csv"
     BASE_API_URL = "https://nizamov.school/inference_benchmark/"
     RESULTS_API_URL = BASE_API_URL + "results/"
+
+    # Порядок колонок фиксирован: история читается по позиции, новые метрики
+    # только дописываются в конец, чтобы старые файлы остались читаемыми
+    CSV_HEADER = [
+        'Дата и время',
+        'Описание',
+        'Модель',
+        'Инференс',
+        'Параметры запуска',
+        'GPU кол-во',
+        'GPU модели',
+        'Параллельных запросов',
+        'Послед. без SO (ток/сек)',
+        'Послед. с SO (ток/сек)',
+        'Паралл. без SO (ток/сек)',
+        'Паралл. с SO (ток/сек)',
+        'Пропускная без SO (ток/сек)',
+        'Пропускная с SO (ток/сек)',
+        'TTFT короткий (с)',
+        'TTFT деловой промпт (с)',
+        'Prefill (ток/сек)',
+        'Генерация (ток/сек)',
+        'Декодирование (ток/сек)',
+        'Кэш префикса',
+        'Выигрыш кэша (x)',
+    ]
 
     def __init__(self, inference: str, model: str, base_url: str, launch: str,
                  gpu_count: int, gpu_models: list,
@@ -74,8 +152,11 @@ class LLMBenchmark:
         self.parallel = parallel
         self.inference_version = inference_version
         self.is_docker = is_docker
+        self.base_url = base_url
+        self.api_key = api_key
+        self.is_ollama = inference.lower() == "ollama"
 
-        if inference.lower() == "ollama":
+        if self.is_ollama:
             self.llm = ChatOllama(base_url=base_url, model=model, temperature=0.1)
         else:
             self.llm = ChatOpenAI(
@@ -244,31 +325,46 @@ class LLMBenchmark:
 
         return gpu_model_ids
 
+    def _migrate_csv(self):
+        """
+        Дописывает новые колонки в CSV, оставшийся от прежних версий
+
+        Заголовок раньше писался только при создании файла, поэтому у накопленной
+        истории он короткий. Без миграции новые значения встали бы под старыми
+        названиями и история читалась бы со сдвигом.
+        """
+        if not self.CSV_FILE.exists():
+            return
+
+        with open(self.CSV_FILE, 'r', newline='', encoding='utf-8') as f:
+            rows = list(csv.reader(f, delimiter=';'))
+
+        if not rows or len(rows[0]) >= len(self.CSV_HEADER):
+            return
+
+        logger.info("Миграция CSV: было %d колонок, стало %d", len(rows[0]), len(self.CSV_HEADER))
+        width = len(self.CSV_HEADER)
+        migrated = [self.CSV_HEADER] + [row + [''] * (width - len(row)) for row in rows[1:]]
+
+        with open(self.CSV_FILE, 'w', newline='', encoding='utf-8') as f:
+            csv.writer(f, delimiter=';').writerows(migrated)
+
     def _save_to_csv(self, results: Dict):
         """Сохраняет результаты в CSV файл"""
+        self._migrate_csv()
         file_exists = self.CSV_FILE.exists()
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        def num(key: str, digits: int = 2) -> str:
+            """Значение метрики или пустая ячейка, если тест не запускался"""
+            value = results.get(key)
+            return f"{value:.{digits}f}" if value else ""
 
         with open(self.CSV_FILE, 'a', newline='', encoding='utf-8') as f:
             writer = csv.writer(f, delimiter=';')
 
             if not file_exists:
-                writer.writerow([
-                    'Дата и время',
-                    'Описание',
-                    'Модель',
-                    'Инференс',
-                    'Параметры запуска',
-                    'GPU кол-во',
-                    'GPU модели',
-                    'Параллельных запросов',
-                    'Послед. без SO (ток/сек)',
-                    'Послед. с SO (ток/сек)',
-                    'Паралл. без SO (ток/сек)',
-                    'Паралл. с SO (ток/сек)',
-                    'Пропускная без SO (ток/сек)',
-                    'Пропускная с SO (ток/сек)',
-                ])
+                writer.writerow(self.CSV_HEADER)
 
             writer.writerow([
                 timestamp,
@@ -279,12 +375,19 @@ class LLMBenchmark:
                 self.gpu_count,
                 self.gpu_models,
                 self.parallel,
-                f"{results['seq_no_so']:.2f}",
-                f"{results['seq_so']:.2f}",
-                f"{results['par_no_so']:.2f}",
-                f"{results['par_so']:.2f}",
-                f"{results['throughput_no_so']:.2f}",
-                f"{results['throughput_so']:.2f}",
+                num('seq_no_so'),
+                num('seq_so'),
+                num('par_no_so'),
+                num('par_so'),
+                num('throughput_no_so'),
+                num('throughput_so'),
+                num('ttft_short', 3),
+                num('ttft_prompt', 3),
+                num('prefill_tps', 0),
+                num('gen_tps'),
+                num('decode_tps'),
+                results.get('prefix_cache_status', ''),
+                num('prefix_cache_gain', 1),
             ])
 
         logger.info("Результаты добавлены в %s", self.CSV_FILE)
@@ -300,7 +403,11 @@ class LLMBenchmark:
         # Возвращаем ID первой GPU модели, как того требует API
         first_gpu_id = self.gpu_model_ids[0] if self.gpu_model_ids else 1
 
-        return {
+        def metric(key: str) -> float:
+            """Незапущенный тест уходит нулём — портал не принимает null"""
+            return round(self.results.get(key) or 0, 2)
+
+        payload = {
             "description": self.description[:255],  # ограничение API
             "model_name": self.model_id,
             "inference": self.inference_id,
@@ -310,30 +417,42 @@ class LLMBenchmark:
             "parallel_count": self.parallel,
             "gpu_model": first_gpu_id,  # API принимает только один ID GPU
             "is_docker": self.is_docker,
-            "sequential_no_so": round(self.results['seq_no_so'], 2),
-            "sequential_with_so": round(self.results['seq_so'], 2),
-            "parallel_no_so": round(self.results['par_no_so'], 2),
-            "parallel_with_so": round(self.results['par_so'], 2),
-            "throughput_no_so": round(self.results['throughput_no_so'], 2),
-            "throughput_with_so": round(self.results['throughput_so'], 2),
+            "sequential_no_so": metric('seq_no_so'),
+            "sequential_with_so": metric('seq_so'),
+            "parallel_no_so": metric('par_no_so'),
+            "parallel_with_so": metric('par_so'),
+            "throughput_no_so": metric('throughput_no_so'),
+            "throughput_with_so": metric('throughput_so'),
         }
+        payload.update(extended_metrics_payload(self.results))
+        return payload
 
-    def _post_results(self, results: Dict):
-        """Отправляет результаты POST-запросом на сервер"""
-        # Сохраняем результаты для использования в prepare_api_data
-        self.results = results
-
-        payload = self.prepare_api_data()
-
+    def _send_payload(self, payload: Dict) -> bool:
+        """Один POST с результатами; True — сервер принял"""
         data = json.dumps(payload).encode("utf-8")
         req = Request(self.RESULTS_API_URL, data=data, headers={"Content-Type": "application/json"})
         try:
             with urlopen(req) as resp:
                 logger.info("Результаты отправлены на %s (HTTP %d)", self.RESULTS_API_URL, resp.status)
+                return True
         except HTTPError as e:
+            if e.code == 400 and any(field in payload for field in EXTENDED_METRIC_FIELDS):
+                # Портал ещё не знает про новые метрики — шлём прежний набор полей
+                logger.warning("Портал отклонил расширенный payload (HTTP 400), "
+                               "повторяю отправку без новых метрик")
+                trimmed = {k: v for k, v in payload.items() if k not in EXTENDED_METRIC_FIELDS}
+                return self._send_payload(trimmed)
             logger.error("Ошибка при отправке результатов: HTTP %d — %s", e.code, e.reason)
+            return False
         except URLError as e:
             logger.error("Не удалось подключиться к %s: %s", self.RESULTS_API_URL, e.reason)
+            return False
+
+    def _post_results(self, results: Dict):
+        """Отправляет результаты POST-запросом на сервер"""
+        # Сохраняем результаты для использования в prepare_api_data
+        self.results = results
+        self._send_payload(self.prepare_api_data())
 
     def single_request(self, test_case: TestCase, use_structured_output: bool = False) -> Dict:
         """
@@ -391,6 +510,186 @@ class LLMBenchmark:
             "output_tokens": output_tokens,
             "tokens_per_second": tokens_per_second
         }
+
+    def _stream_kwargs(self, max_tokens: Optional[int] = None) -> Dict:
+        """
+        Параметры стриминга под конкретный движок
+
+        У Ollama свой набор имён (num_predict вместо max_tokens) и нет
+        stream_usage — лишний параметр она отдаст серверу и получит ошибку.
+        """
+        kwargs: Dict = {}
+        if self.is_ollama:
+            if max_tokens:
+                kwargs["num_predict"] = max_tokens
+        else:
+            kwargs["stream_usage"] = True
+            if max_tokens:
+                kwargs["max_tokens"] = max_tokens
+        return kwargs
+
+    def stream_request(self, prompt: str, max_tokens: Optional[int] = None,
+                       label: str = "") -> Dict:
+        """
+        Стриминговый запрос с разбивкой времени на prefill и генерацию
+
+        TTFT (time to first token) — время до первого токена с текстом. Именно
+        оно определяет, через сколько пользователь увидит начало ответа, и
+        именно в нём сидит обработка входного промпта.
+
+        Скорость генерации считается от начала запроса, а не от первого токена:
+        движок может отдавать чанки пачками (короткий ответ прилетает одним
+        куском), и деление на «время после TTFT» даёт бессмысленные тысячи
+        токенов в секунду.
+
+        Args:
+            prompt: текст запроса
+            max_tokens: потолок длины ответа (нужен для сопоставимости замеров)
+            label: имя сценария для логов
+
+        Returns:
+            словарь с ttft, total, токенами и скоростями
+        """
+        start_time = time.time()
+        ttft: Optional[float] = None
+        content_chunks = 0
+        input_tokens = 0
+        output_tokens = 0
+
+        try:
+            for chunk in self.llm.stream(prompt, **self._stream_kwargs(max_tokens)):
+                content = getattr(chunk, "content", None)
+                if isinstance(content, str) and content:
+                    if ttft is None:
+                        ttft = time.time() - start_time
+                    content_chunks += 1
+
+                usage = getattr(chunk, "usage_metadata", None)
+                if usage:
+                    input_tokens = usage.get("input_tokens", 0) or input_tokens
+                    output_tokens = usage.get("output_tokens", 0) or output_tokens
+        except Exception as e:
+            total_time = time.time() - start_time
+            logger.error("Ошибка при стриминговом запросе (%s): %s: %s",
+                         label or "без имени", type(e).__name__, e)
+            return {
+                "ttft": None, "time": total_time, "input_tokens": 0, "output_tokens": 0,
+                "e2e_tps": 0.0, "prefill_tps": None, "decode_tps": None, "chunks": 0,
+            }
+
+        total_time = time.time() - start_time
+
+        if not output_tokens:
+            # Движок не прислал usage — считаем чанки: один чанк ≈ один токен
+            output_tokens = content_chunks
+            if content_chunks:
+                logger.warning("usage_metadata отсутствует (%s), токены оценены по числу чанков",
+                               label or "без имени")
+
+        e2e_tps = output_tokens / total_time if total_time > 0 and output_tokens else 0.0
+        prefill_tps = input_tokens / ttft if ttft and ttft > 0 and input_tokens else None
+
+        # Скорость декодирования имеет смысл только при настоящем стриминге:
+        # если ответ пришёл одним-двумя кусками, знаменатель случайный
+        decode_time = total_time - ttft if ttft else 0.0
+        if content_chunks >= 3 and decode_time > 0.05 and output_tokens:
+            decode_tps = output_tokens / decode_time
+        else:
+            decode_tps = None
+
+        return {
+            "ttft": ttft,
+            "time": total_time,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "e2e_tps": e2e_tps,
+            "prefill_tps": prefill_tps,
+            "decode_tps": decode_tps,
+            "chunks": content_chunks,
+        }
+
+    def run_latency(self, num_runs: int = 3, long_tokens: int = 300) -> Dict[str, Stats]:
+        """
+        Замер латентности: TTFT на коротком и длинном промпте, скорость генерации
+
+        Три блока отвечают на разные вопросы:
+        - короткая реплика: сколько стоит сам запуск запроса (очередь + минимальный prefill);
+        - деловое письмо (~700 токенов): во сколько обходится prefill рабочего промпта;
+        - длинная генерация с потолком токенов: чистая скорость декодирования,
+          сопоставимая между конфигурациями, потому что длина ответа зафиксирована.
+
+        Args:
+            num_runs: число замеров в первых двух блоках
+            long_tokens: потолок токенов в блоке длинной генерации
+
+        Returns:
+            словарь Stats по каждой метрике
+        """
+        logger.info("Тест латентности: %d замеров, длинный прогон до %d токенов",
+                    num_runs, long_tokens)
+
+        short_ttft: List[float] = []
+        for i in range(num_runs):
+            question = SHORT_QUESTIONS[i % len(SHORT_QUESTIONS)]
+            result = self.stream_request(question, label=f"короткий #{i + 1}")
+            if result["ttft"] is not None:
+                short_ttft.append(result["ttft"])
+            logger.debug("Короткий промпт %d/%d: TTFT %s, %d ток., %.2f ток/сек",
+                         i + 1, num_runs, _fmt_optional(result["ttft"], 3),
+                         result["output_tokens"], result["e2e_tps"])
+
+        prompt_ttft: List[float] = []
+        prefill: List[float] = []
+        for i in range(num_runs):
+            result = self.stream_request(LONG_PROMPT_CASE.prompt, label=f"prefill #{i + 1}")
+            if result["ttft"] is not None:
+                prompt_ttft.append(result["ttft"])
+            if result["prefill_tps"] is not None:
+                prefill.append(result["prefill_tps"])
+            logger.debug("Длинный промпт %d/%d: TTFT %s, вход %d ток., prefill %s ток/сек",
+                         i + 1, num_runs, _fmt_optional(result["ttft"], 3),
+                         result["input_tokens"], _fmt_optional(result["prefill_tps"], 0))
+
+        gen_tps: List[float] = []
+        decode_tps: List[float] = []
+        for i in range(2):
+            result = self.stream_request(LONG_GENERATION_PROMPT, max_tokens=long_tokens,
+                                         label=f"генерация #{i + 1}")
+            if result["e2e_tps"]:
+                gen_tps.append(result["e2e_tps"])
+            if result["decode_tps"] is not None:
+                decode_tps.append(result["decode_tps"])
+            logger.debug("Длинная генерация %d/2: %d ток. за %.2f с, %.2f ток/сек",
+                         i + 1, result["output_tokens"], result["time"], result["e2e_tps"])
+
+        stats = {
+            "ttft_short": Stats.of(short_ttft),
+            "ttft_prompt": Stats.of(prompt_ttft),
+            "prefill_tps": Stats.of(prefill),
+            "gen_tps": Stats.of(gen_tps),
+            "decode_tps": Stats.of(decode_tps),
+        }
+
+        logger.info("TTFT короткий промпт: %s", stats["ttft_short"].format("с", 3))
+        logger.info("TTFT деловой промпт: %s", stats["ttft_prompt"].format("с", 3))
+        logger.info("Prefill %.0f ток/сек, генерация %.1f ток/сек (декодирование %.1f)",
+                    stats["prefill_tps"].median, stats["gen_tps"].median,
+                    stats["decode_tps"].median)
+
+        return stats
+
+    def run_prefix_cache(self, progress=None) -> PrefixCacheResult:
+        """
+        Проверяет, переиспользует ли движок KV общего начала промпта
+
+        Ollama по нативному API сюда не подходит: тест ходит напрямую
+        в /v1/chat/completions, чтобы прочитать cached_tokens и /metrics.
+        """
+        tester = PrefixCacheTester(self.base_url, self.model_name_from_config, self.api_key)
+        try:
+            return tester.run(progress=progress)
+        finally:
+            tester.close()
 
     async def _parallel_request(self, test_case: TestCase, request_id: int, use_structured_output: bool = True) -> Dict:
         """Асинхронный запрос к модели (для параллельного выполнения)"""
