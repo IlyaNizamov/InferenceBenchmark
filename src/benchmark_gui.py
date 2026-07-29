@@ -197,6 +197,11 @@ class BenchmarkWorker(QThread):
                 results['par_so'] = par_so_result['avg_speed']
                 results['throughput_so'] = par_so_result['throughput'] if run_throughput else 0.0
 
+            # Тесты, которые запускали, но данных они не дали: об этом должен
+            # знать и лог, и пользователь — иначе пустые колонки в CSV читаются
+            # как «движок так умеет», а не как «замер не состоялся»
+            failed = []
+
             if self.config.get('run_latency', False):
                 self.progress.emit("Запуск теста латентности (TTFT, prefill, генерация)...")
                 stats = benchmark.run_latency(
@@ -209,12 +214,17 @@ class BenchmarkWorker(QThread):
                 results['prefill_tps'] = stats['prefill_tps'].median or None
                 results['gen_tps'] = stats['gen_tps'].median or None
                 results['decode_tps'] = stats['decode_tps'].median or None
+                if not any(s.count for s in stats.values()):
+                    failed.append("латентность")
 
             if self.config.get('run_prefix_cache', False):
                 self.progress.emit("Запуск теста кэша префикса...")
                 prefix = benchmark.run_prefix_cache(progress=self.progress.emit)
                 results['prefix_points'] = prefix.points
-                if not prefix.supported:
+                if not prefix.available:
+                    results['prefix_cache_status'] = "движок недоступен"
+                    failed.append("кэш префикса")
+                elif not prefix.supported:
                     results['prefix_cache_status'] = "не поддерживается движком"
                 elif prefix.detected:
                     results['prefix_cache_hit'] = True
@@ -228,9 +238,20 @@ class BenchmarkWorker(QThread):
                     # Тест латентности не запускали — prefill известен из холодных замеров кэша
                     results['prefill_tps'] = prefix.prefill_tps or None
 
-            logger.info("=" * 80)
-            logger.info("БЕНЧМАРК ЗАВЕРШЁН УСПЕШНО")
-            logger.info("=" * 80)
+            if failed:
+                logger.warning("=" * 80)
+                logger.warning("БЕНЧМАРК ЗАВЕРШЁН, НО ЧАСТЬ ТЕСТОВ НЕ ДАЛА ДАННЫХ: %s",
+                               ", ".join(failed))
+                logger.warning("Проверьте, жив ли движок инференса: %s", self.config['base_url'])
+                logger.warning("=" * 80)
+                self.progress.emit(
+                    f"Внимание: не дали результата — {', '.join(failed)}. "
+                    "Проверьте состояние движка инференса."
+                )
+            else:
+                logger.info("=" * 80)
+                logger.info("БЕНЧМАРК ЗАВЕРШЁН УСПЕШНО")
+                logger.info("=" * 80)
 
             self.finished.emit(results)
 

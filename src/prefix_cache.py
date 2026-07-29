@@ -15,7 +15,6 @@ llama.cpp, SGLang, TGI). Ollama по нативному API сюда не под
 нужен её OpenAI-совместимый эндпоинт.
 """
 
-import json
 import logging
 import re
 import time
@@ -23,9 +22,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
-import requests
-
 from metrics import median
+from streaming import StreamClient, StreamOptions, StreamResult
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +69,9 @@ class PrefixCacheResult:
     points: List[PrefixCachePoint]
     supported: bool
     error: str = ""
+    # Сервер отвечал на запросы. False — движок упал или недоступен, и
+    # «кэша нет» в отчёте означало бы неправду про конфигурацию
+    available: bool = True
 
     @property
     def gain(self) -> float:
@@ -100,100 +101,33 @@ class PrefixCacheTester:
     """Гоняет пары «холодный/повторный запрос» по промптам растущей длины"""
 
     def __init__(self, base_url: str, model: str, api_key: str = "local", timeout: float = 180.0):
-        self.base_url = base_url.rstrip("/")
-        if not self.base_url.endswith("/v1"):
-            # У Ollama в настройках стоит корень (http://localhost:11434), а тест
-            # ходит по OpenAI-совместимому пути — он живёт в /v1
-            self.base_url += "/v1"
-        self.model = model
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        })
-        self.timeout = timeout
-        # Часть движков ругается на неизвестные поля в теле — тогда шлём минимальный набор
-        self._minimal_body = False
-
-    def _metrics_root(self) -> str:
-        """Корень сервера: /metrics живёт рядом с /v1, а не внутри него"""
-        return self.base_url.rsplit("/v1", 1)[0]
+        self.client = StreamClient(base_url, model, api_key, timeout)
+        self.base_url = self.client.base_url
 
     def _prefix_hits(self) -> Optional[float]:
         """Счётчик попаданий из /metrics; None — движок его не отдаёт (не vLLM)"""
-        try:
-            resp = self.session.get(f"{self._metrics_root()}/metrics", timeout=10.0)
-            resp.raise_for_status()
-        except requests.RequestException:
+        text = self.client.get_metrics()
+        if text is None:
             return None
 
-        match = re.search(r"^vllm:prefix_cache_hits_total\{[^}]*\} ([0-9.e+-]+)$", resp.text, re.M)
+        match = re.search(r"^vllm:prefix_cache_hits_total\{[^}]*\} ([0-9.e+-]+)$", text, re.M)
         return float(match.group(1)) if match else None
 
-    def _build_body(self, system: str) -> dict:
-        """Тело запроса: короткий детерминированный ответ, чтобы мерить только prefill"""
-        body = {
-            "model": self.model,
-            "messages": [
+    def _ask(self, system: str, label: str = "") -> StreamResult:
+        """
+        Один стриминговый запрос: короткий детерминированный ответ, чтобы мерить prefill
+
+        Рассуждения отключены — иначе первый токен приходит после блока
+        размышлений и TTFT перестаёт отражать обработку промпта.
+        """
+        return self.client.chat(
+            [
                 {"role": "system", "content": system},
                 {"role": "user", "content": "Скажи одно слово."},
             ],
-            "stream": True,
-            "temperature": 0.0,
-            "max_tokens": 8,
-            "stream_options": {"include_usage": True},
-        }
-        if not self._minimal_body:
-            # Отключаем рассуждения там, где они есть: иначе первый токен приходит
-            # после блока размышлений и TTFT перестаёт отражать prefill
-            body["chat_template_kwargs"] = {"enable_thinking": False}
-        return body
-
-    def _ask(self, system: str) -> tuple:
-        """
-        Один стриминговый запрос
-
-        Returns:
-            (ttft в секундах, размер промпта в токенах, cached_tokens или None)
-        """
-        url = f"{self.base_url}/chat/completions"
-        start = time.perf_counter()
-        ttft: Optional[float] = None
-        prompt_tokens = 0
-        cached: Optional[int] = None
-
-        with self.session.post(url, json=self._build_body(system), stream=True, timeout=self.timeout) as resp:
-            if resp.status_code == 400 and not self._minimal_body:
-                # Движок не понял chat_template_kwargs — повторяем без него
-                self._minimal_body = True
-                resp.close()
-                return self._ask(system)
-            resp.raise_for_status()
-
-            for line in resp.iter_lines(decode_unicode=True):
-                if not line or not line.startswith("data: "):
-                    continue
-                payload = line[6:].strip()
-                if payload == "[DONE]":
-                    continue
-                try:
-                    obj = json.loads(payload)
-                except json.JSONDecodeError:
-                    continue
-
-                usage = obj.get("usage")
-                if usage:
-                    prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
-                    details = usage.get("prompt_tokens_details") or {}
-                    if details.get("cached_tokens") is not None:
-                        cached = details["cached_tokens"]
-
-                for choice in obj.get("choices", []):
-                    delta = choice.get("delta") or {}
-                    if delta.get("content") and ttft is None:
-                        ttft = time.perf_counter() - start
-
-        return ttft or -1.0, prompt_tokens, cached
+            StreamOptions(max_tokens=8, temperature=0.0),
+            label=label,
+        )
 
     def run(self, repeats: tuple = DEFAULT_REPEATS,
             progress: Optional[Callable[[str], None]] = None) -> PrefixCacheResult:
@@ -211,44 +145,57 @@ class PrefixCacheTester:
 
         points: List[PrefixCachePoint] = []
 
-        try:
-            # Прогрев: первый запрос процесса платит за CUDA-графы и прочий разогрев,
-            # иначе он маскируется под «холодный» замер и завышает выигрыш кэша
-            self._ask("Отвечай одним словом.")
-        except requests.RequestException as e:
-            logger.warning("Тест кэша префикса недоступен на %s: %s", self.base_url, e)
-            return PrefixCacheResult(points=[], supported=False, error=str(e))
+        # Прогрев: первый запрос процесса платит за CUDA-графы и прочий разогрев,
+        # иначе он маскируется под «холодный» замер и завышает выигрыш кэша
+        warmup = self._ask("Отвечай одним словом.", label="прогрев")
+        if warmup.error:
+            logger.warning("Тест кэша префикса недоступен на %s: %s",
+                           self.base_url, warmup.error)
+            return PrefixCacheResult(points=[], supported=False, error=warmup.error,
+                                     available=not warmup.network_error)
 
         for count in repeats:
             # Маркер в начале делает префикс уникальным для этого прогона: иначе
             # «холодный» замер бьёт в кэш, оставшийся от прошлого запуска бенчмарка
             system = f"Отвечай одним словом. Сессия {uuid.uuid4()}. " + FILLER * count
 
-            try:
-                hits_before = self._prefix_hits()
-                cold, prompt_tokens, _ = self._ask(system)
-                warm, _, cached = self._ask(system)
-                time.sleep(1.0)  # метрики публикуются с задержкой
-                hits_after = self._prefix_hits()
-            except requests.RequestException as e:
-                logger.error("Ошибка в точке %d повторов: %s", count, e)
+            hits_before = self._prefix_hits()
+            cold = self._ask(system, label=f"холодный {count}")
+            warm = self._ask(system, label=f"повтор {count}")
+
+            if cold.network_error or warm.network_error:
+                # Движок перестал отвечать — остальные точки только повторят обрыв
+                logger.error("Тест кэша префикса прерван: движок перестал отвечать (%s)",
+                             cold.error or warm.error)
+                return PrefixCacheResult(points=points, supported=False,
+                                         error=cold.error or warm.error, available=False)
+
+            if cold.error or warm.error:
+                logger.error("Ошибка в точке %d повторов: %s", count, cold.error or warm.error)
                 continue
+
+            if cold.ttft is None or warm.ttft is None:
+                logger.warning("В точке %d повторов движок не прислал ни одного токена", count)
+                continue
+
+            time.sleep(1.0)  # метрики публикуются с задержкой
+            hits_after = self._prefix_hits()
 
             delta = None if hits_before is None or hits_after is None else hits_after - hits_before
             point = PrefixCachePoint(
-                prompt_tokens=prompt_tokens,
-                cold_ttft=cold,
-                warm_ttft=warm,
-                cached_tokens=cached,
+                prompt_tokens=cold.prompt_tokens,
+                cold_ttft=cold.ttft,
+                warm_ttft=warm.ttft,
+                cached_tokens=warm.cached_tokens,
                 hits_delta=delta,
             )
             points.append(point)
 
             report(
-                f"Кэш префикса, промпт {prompt_tokens} ток.: "
-                f"холодный TTFT {cold:.3f} с, повтор {warm:.3f} с "
+                f"Кэш префикса, промпт {point.prompt_tokens} ток.: "
+                f"холодный TTFT {point.cold_ttft:.3f} с, повтор {point.warm_ttft:.3f} с "
                 f"(выигрыш {point.gain:.1f}x), prefill {point.prefill_tps:.0f} ток/сек, "
-                f"кэш {'—' if cached is None else cached} ток."
+                f"кэш {'—' if point.cached_tokens is None else point.cached_tokens} ток."
             )
 
         if not points:
@@ -266,4 +213,4 @@ class PrefixCacheTester:
 
     def close(self):
         """Закрывает HTTP-сессию"""
-        self.session.close()
+        self.client.close()

@@ -20,6 +20,7 @@ from langchain_ollama import ChatOllama
 
 from metrics import Stats
 from prefix_cache import PrefixCacheResult, PrefixCacheTester
+from streaming import StreamClient, StreamOptions, StreamResult
 from prompts import (
     LONG_GENERATION_PROMPT,
     LONG_PROMPT_CASE,
@@ -34,6 +35,13 @@ logger = logging.getLogger(__name__)
 def _fmt_optional(value: Optional[float], digits: int = 2) -> str:
     """Число или прочерк — часть замеров не состоится на любом движке"""
     return f"{value:.{digits}f}" if value is not None else "—"
+
+
+# Потолок ответа в замерах TTFT. Первый токен — единственное, что здесь
+# измеряется, дочитывать ответ незачем; заодно короткий ответ держит запрос
+# далеко от конца контекста (см. модуль streaming о крахе спекулятивного
+# декодирования на этой границе).
+TTFT_MAX_TOKENS = 32
 
 
 # Метрики латентности и кэша префикса, которых не было в первых версиях портала.
@@ -155,6 +163,9 @@ class LLMBenchmark:
         self.base_url = base_url
         self.api_key = api_key
         self.is_ollama = inference.lower() == "ollama"
+        # Замеры латентности ходят мимо langchain: он выбрасывает из потока
+        # reasoning_content, без которого TTFT reasoning-модели не измерить
+        self._stream_client: Optional[StreamClient] = None
 
         if self.is_ollama:
             self.llm = ChatOllama(base_url=base_url, model=model, temperature=0.1)
@@ -511,31 +522,25 @@ class LLMBenchmark:
             "tokens_per_second": tokens_per_second
         }
 
-    def _stream_kwargs(self, max_tokens: Optional[int] = None) -> Dict:
-        """
-        Параметры стриминга под конкретный движок
+    @property
+    def stream_client(self) -> StreamClient:
+        """Общий SSE-клиент для замеров латентности (создаётся при первом обращении)"""
+        if self._stream_client is None:
+            self._stream_client = StreamClient(
+                self.base_url, self.model_name_from_config, self.api_key
+            )
+        return self._stream_client
 
-        У Ollama свой набор имён (num_predict вместо max_tokens) и нет
-        stream_usage — лишний параметр она отдаст серверу и получит ошибку.
-        """
-        kwargs: Dict = {}
-        if self.is_ollama:
-            if max_tokens:
-                kwargs["num_predict"] = max_tokens
-        else:
-            kwargs["stream_usage"] = True
-            if max_tokens:
-                kwargs["max_tokens"] = max_tokens
-        return kwargs
-
-    def stream_request(self, prompt: str, max_tokens: Optional[int] = None,
+    def stream_request(self, prompt: str, max_tokens: int,
                        label: str = "") -> Dict:
         """
         Стриминговый запрос с разбивкой времени на prefill и генерацию
 
-        TTFT (time to first token) — время до первого токена с текстом. Именно
-        оно определяет, через сколько пользователь увидит начало ответа, и
-        именно в нём сидит обработка входного промпта.
+        TTFT (time to first token) — время до первого токена потока. Именно оно
+        определяет, через сколько пользователь увидит, что модель ответила, и
+        именно в нём сидит обработка входного промпта. У reasoning-модели поток
+        начинается с рассуждений, поэтому они считаются наравне с ответом:
+        иначе TTFT мерил бы длину размышлений, а не prefill.
 
         Скорость генерации считается от начала запроса, а не от первого токена:
         движок может отдавать чанки пачками (короткий ответ прилетает одним
@@ -544,55 +549,47 @@ class LLMBenchmark:
 
         Args:
             prompt: текст запроса
-            max_tokens: потолок длины ответа (нужен для сопоставимости замеров)
+            max_tokens: потолок длины ответа — обязателен, см. модуль streaming
             label: имя сценария для логов
 
         Returns:
             словарь с ttft, total, токенами и скоростями
         """
-        start_time = time.time()
-        ttft: Optional[float] = None
-        content_chunks = 0
-        input_tokens = 0
-        output_tokens = 0
+        result = self.stream_client.chat(
+            [{"role": "user", "content": prompt}],
+            StreamOptions(max_tokens=max_tokens),
+            label=label,
+        )
 
-        try:
-            for chunk in self.llm.stream(prompt, **self._stream_kwargs(max_tokens)):
-                content = getattr(chunk, "content", None)
-                if isinstance(content, str) and content:
-                    if ttft is None:
-                        ttft = time.time() - start_time
-                    content_chunks += 1
-
-                usage = getattr(chunk, "usage_metadata", None)
-                if usage:
-                    input_tokens = usage.get("input_tokens", 0) or input_tokens
-                    output_tokens = usage.get("output_tokens", 0) or output_tokens
-        except Exception as e:
-            total_time = time.time() - start_time
-            logger.error("Ошибка при стриминговом запросе (%s): %s: %s",
-                         label or "без имени", type(e).__name__, e)
+        if result.error:
             return {
-                "ttft": None, "time": total_time, "input_tokens": 0, "output_tokens": 0,
+                "ttft": None, "time": result.total, "input_tokens": 0, "output_tokens": 0,
                 "e2e_tps": 0.0, "prefill_tps": None, "decode_tps": None, "chunks": 0,
+                "error": result.error, "network_error": result.network_error,
             }
 
-        total_time = time.time() - start_time
+        if result.reasoning_chunks and not result.visible_chunks:
+            # Рассуждения отключить не удалось, и потолок токенов кончился
+            # раньше самого ответа: замер прошёл, но TTFT относится к началу
+            # размышлений — на сопоставимость с не-reasoning движками не влияет
+            logger.info("Ответ (%s) состоит только из рассуждений: %d чанк(ов) reasoning",
+                        label or "без имени", result.reasoning_chunks)
 
-        if not output_tokens:
-            # Движок не прислал usage — считаем чанки: один чанк ≈ один токен
-            output_tokens = content_chunks
-            if content_chunks:
-                logger.warning("usage_metadata отсутствует (%s), токены оценены по числу чанков",
-                               label or "без имени")
+        if not result.prompt_tokens or (not result.completion_tokens and result.chunks == 0):
+            logger.warning("Движок не прислал usage (%s), часть метрик будет пустой",
+                           label or "без имени")
+
+        total_time = result.total
+        output_tokens = result.completion_tokens
+        ttft = result.ttft
 
         e2e_tps = output_tokens / total_time if total_time > 0 and output_tokens else 0.0
-        prefill_tps = input_tokens / ttft if ttft and ttft > 0 and input_tokens else None
+        prefill_tps = result.prompt_tokens / ttft if ttft and ttft > 0 and result.prompt_tokens else None
 
         # Скорость декодирования имеет смысл только при настоящем стриминге:
         # если ответ пришёл одним-двумя кусками, знаменатель случайный
         decode_time = total_time - ttft if ttft else 0.0
-        if content_chunks >= 3 and decode_time > 0.05 and output_tokens:
+        if result.chunks >= 3 and decode_time > 0.05 and output_tokens:
             decode_tps = output_tokens / decode_time
         else:
             decode_tps = None
@@ -600,12 +597,14 @@ class LLMBenchmark:
         return {
             "ttft": ttft,
             "time": total_time,
-            "input_tokens": input_tokens,
+            "input_tokens": result.prompt_tokens,
             "output_tokens": output_tokens,
             "e2e_tps": e2e_tps,
             "prefill_tps": prefill_tps,
             "decode_tps": decode_tps,
-            "chunks": content_chunks,
+            "chunks": result.chunks,
+            "error": "",
+            "network_error": False,
         }
 
     def run_latency(self, num_runs: int = 3, long_tokens: int = 300) -> Dict[str, Stats]:
@@ -618,6 +617,10 @@ class LLMBenchmark:
         - длинная генерация с потолком токенов: чистая скорость декодирования,
           сопоставимая между конфигурациями, потому что длина ответа зафиксирована.
 
+        Каждый запрос ограничен по длине ответа: в первых двух блоках меряется
+        только первый токен, а неограниченная генерация reasoning-модели уходит
+        к концу контекста и роняет движок (см. модуль streaming).
+
         Args:
             num_runs: число замеров в первых двух блоках
             long_tokens: потолок токенов в блоке длинной генерации
@@ -625,13 +628,22 @@ class LLMBenchmark:
         Returns:
             словарь Stats по каждой метрике
         """
-        logger.info("Тест латентности: %d замеров, длинный прогон до %d токенов",
-                    num_runs, long_tokens)
+        logger.info("Тест латентности: %d замеров, TTFT до %d токенов, "
+                    "длинный прогон до %d токенов",
+                    num_runs, TTFT_MAX_TOKENS, long_tokens)
+
+        # Сервер, оборвавший связь, не оживёт к следующему замеру: серию
+        # прерываем, чтобы не молотить в мёртвый порт и не выдать нули за результат
+        aborted = False
 
         short_ttft: List[float] = []
         for i in range(num_runs):
             question = SHORT_QUESTIONS[i % len(SHORT_QUESTIONS)]
-            result = self.stream_request(question, label=f"короткий #{i + 1}")
+            result = self.stream_request(question, max_tokens=TTFT_MAX_TOKENS,
+                                         label=f"короткий #{i + 1}")
+            if result.get("network_error"):
+                aborted = True
+                break
             if result["ttft"] is not None:
                 short_ttft.append(result["ttft"])
             logger.debug("Короткий промпт %d/%d: TTFT %s, %d ток., %.2f ток/сек",
@@ -641,7 +653,13 @@ class LLMBenchmark:
         prompt_ttft: List[float] = []
         prefill: List[float] = []
         for i in range(num_runs):
-            result = self.stream_request(LONG_PROMPT_CASE.prompt, label=f"prefill #{i + 1}")
+            if aborted:
+                break
+            result = self.stream_request(LONG_PROMPT_CASE.prompt, max_tokens=TTFT_MAX_TOKENS,
+                                         label=f"prefill #{i + 1}")
+            if result.get("network_error"):
+                aborted = True
+                break
             if result["ttft"] is not None:
                 prompt_ttft.append(result["ttft"])
             if result["prefill_tps"] is not None:
@@ -653,14 +671,23 @@ class LLMBenchmark:
         gen_tps: List[float] = []
         decode_tps: List[float] = []
         for i in range(2):
+            if aborted:
+                break
             result = self.stream_request(LONG_GENERATION_PROMPT, max_tokens=long_tokens,
                                          label=f"генерация #{i + 1}")
+            if result.get("network_error"):
+                aborted = True
+                break
             if result["e2e_tps"]:
                 gen_tps.append(result["e2e_tps"])
             if result["decode_tps"] is not None:
                 decode_tps.append(result["decode_tps"])
             logger.debug("Длинная генерация %d/2: %d ток. за %.2f с, %.2f ток/сек",
                          i + 1, result["output_tokens"], result["time"], result["e2e_tps"])
+
+        if aborted:
+            logger.error("Тест латентности прерван: движок инференса перестал отвечать. "
+                         "Незаполненные метрики останутся пустыми, а не нулевыми.")
 
         stats = {
             "ttft_short": Stats.of(short_ttft),
@@ -670,11 +697,14 @@ class LLMBenchmark:
             "decode_tps": Stats.of(decode_tps),
         }
 
+        def value(key: str, digits: int) -> str:
+            """Метрика без единого удачного замера показывается прочерком"""
+            return _fmt_optional(stats[key].median if stats[key].count else None, digits)
+
         logger.info("TTFT короткий промпт: %s", stats["ttft_short"].format("с", 3))
         logger.info("TTFT деловой промпт: %s", stats["ttft_prompt"].format("с", 3))
-        logger.info("Prefill %.0f ток/сек, генерация %.1f ток/сек (декодирование %.1f)",
-                    stats["prefill_tps"].median, stats["gen_tps"].median,
-                    stats["decode_tps"].median)
+        logger.info("Prefill %s ток/сек, генерация %s ток/сек (декодирование %s)",
+                    value("prefill_tps", 0), value("gen_tps", 1), value("decode_tps", 1))
 
         return stats
 
