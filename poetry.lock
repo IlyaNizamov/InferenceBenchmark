@@ -1585,4 +1585,4 @@ cffi = ["cffi (>=1.17,<2.0) ; platform_python_implementation != \"PyPy\" and pyt
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "9b69b03f573578da11c6ad6979fb68720eba4a6c0cde01b743ad1a031bba5570"
+content-hash = "5a5fa2f43eb2195d7875f08b3a416fc1e078092c31eb402679de799356dc99c1"
