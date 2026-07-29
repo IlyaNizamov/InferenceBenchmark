@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 import logging
 import os
+import re
 import sys
 from typing import Dict, List, Optional
 
@@ -270,6 +271,48 @@ class BenchmarkWorker(QThread):
 class MainWindow(QMainWindow):
     """Основное окно приложения"""
 
+    # Пояснение к каждой строке результатов: без него таблица читается как
+    # набор одинаковых «ток/сек», из которого не ясно, что с чем сравнивать
+    METRIC_HINTS = {
+        "Последовательный без SO":
+            "Скорость генерации для одного пользователя без ограничений формата — "
+            "верхняя планка отзывчивости движка.",
+        "Последовательный с SO":
+            "То же по одному запросу, но ответ по JSON-схеме. Разница со строкой "
+            "выше — цена structured output.",
+        "Параллельный без SO":
+            "Средняя скорость одного запроса, когда их идёт много одновременно. "
+            "Проседание относительно последовательного теста — это норма.",
+        "Параллельный с SO":
+            "То же под нагрузкой, но с JSON-схемой.",
+        "Пропускная без SO":
+            "Суммарная скорость сервера на всех параллельных запросах. Главная "
+            "цифра для многопользовательского сценария.",
+        "Пропускная с SO":
+            "Суммарная скорость сервера под нагрузкой с JSON-схемой.",
+        "TTFT, короткий промпт":
+            "Время до первого токена на коротком промпте — задержка движка "
+            "почти без контекста.",
+        "TTFT, деловой промпт (~700 ток.)":
+            "Время до первого токена на промпте ~700 токенов. Показывает, как "
+            "быстро движок прожёвывает реальный контекст.",
+        "Prefill (обработка входа)":
+            "Скорость чтения входного промпта. Чем выше, тем дешевле длинный "
+            "системный промпт и история диалога.",
+        "Генерация (от начала запроса)":
+            "Скорость выдачи ответа с учётом ожидания первого токена — то, что "
+            "чувствует пользователь.",
+        "Декодирование (после TTFT)":
+            "Чистая скорость выдачи токенов уже после первого, без задержки на "
+            "prefill.",
+        "Кэш префикса":
+            "Переиспользует ли движок KV-кэш общего начала промпта. При попадании "
+            "повторный запрос с тем же префиксом почти не тратит prefill.",
+        "Выигрыш кэша по TTFT":
+            "Во сколько раз быстрее приходит первый токен при попадании в кэш "
+            "префикса.",
+    }
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("LLM Benchmark GUI")
@@ -433,42 +476,79 @@ class MainWindow(QMainWindow):
         # Группа выбора тестов
         tests_group = QGroupBox("Выбор тестов")
         tests_layout = QVBoxLayout(tests_group)
+        tests_layout.setSpacing(2)
+
+        def add_test(checkbox: QCheckBox, hint: str, checked: bool):
+            """Чекбокс с постоянной подсказкой под ним: по одному названию
+            не понять, чем тесты отличаются, а тултип виден только при наведении"""
+            checkbox.setChecked(checked)
+            checkbox.setToolTip(hint)
+            tests_layout.addWidget(checkbox)
+
+            hint_label = QLabel(hint)
+            hint_label.setObjectName("test_hint")
+            hint_label.setWordWrap(True)
+            tests_layout.addWidget(hint_label)
+            tests_layout.addSpacing(8)
 
         self.test_seq_no_so_cb = QCheckBox("Последовательный без SO")
-        self.test_seq_no_so_cb.setChecked(True)
-        tests_layout.addWidget(self.test_seq_no_so_cb)
+        add_test(
+            self.test_seq_no_so_cb,
+            "Запросы идут по одному, ответ обычным текстом. Базовая скорость "
+            "генерации для одного пользователя — верхняя планка отзывчивости.",
+            True
+        )
 
         self.test_seq_so_cb = QCheckBox("Последовательный с SO")
-        self.test_seq_so_cb.setChecked(True)
-        tests_layout.addWidget(self.test_seq_so_cb)
+        add_test(
+            self.test_seq_so_cb,
+            "То же по одному запросу, но ответ по JSON-схеме (structured output). "
+            "Разница с предыдущим тестом показывает, во сколько обходится грамматика.",
+            True
+        )
 
         self.test_par_no_so_cb = QCheckBox("Параллельный без SO")
-        self.test_par_no_so_cb.setChecked(True)
-        tests_layout.addWidget(self.test_par_no_so_cb)
+        add_test(
+            self.test_par_no_so_cb,
+            "Все запросы уходят одновременно (число берётся из поля «Параллельных "
+            "запросов»), ответ обычным текстом. Меряет среднюю скорость одного "
+            "запроса под нагрузкой.",
+            True
+        )
 
         self.test_par_so_cb = QCheckBox("Параллельный с SO")
-        self.test_par_so_cb.setChecked(True)
-        tests_layout.addWidget(self.test_par_so_cb)
+        add_test(
+            self.test_par_so_cb,
+            "То же под нагрузкой, но с JSON-схемой: цена structured output, "
+            "когда движок обслуживает много пользователей сразу.",
+            True
+        )
 
-        self.test_throughput_cb = QCheckBox("Пропускная способность (рассчитывается из параллельных тестов)")
-        self.test_throughput_cb.setChecked(False)
-        tests_layout.addWidget(self.test_throughput_cb)
+        self.test_throughput_cb = QCheckBox("Пропускная способность")
+        add_test(
+            self.test_throughput_cb,
+            "Суммарная скорость сервера на всех параллельных запросах, а не на "
+            "одном. Считается из параллельных тестов, отдельного прогона не "
+            "требует — нужен хотя бы один параллельный тест выше.",
+            False
+        )
 
         self.test_latency_cb = QCheckBox("Латентность: TTFT, prefill, скорость генерации")
-        self.test_latency_cb.setToolTip(
-            "Стриминговый замер: время до первого токена на коротком и длинном промпте, "
-            "скорость обработки входа и скорость генерации"
+        add_test(
+            self.test_latency_cb,
+            "Стриминговый замер: время до первого токена на коротком и длинном "
+            "промпте, скорость обработки входа (prefill) и скорость генерации.",
+            True
         )
-        self.test_latency_cb.setChecked(True)
-        tests_layout.addWidget(self.test_latency_cb)
 
-        self.test_prefix_cache_cb = QCheckBox("Кэш префикса (нужен OpenAI-совместимый /v1)")
-        self.test_prefix_cache_cb.setToolTip(
-            "Проверяет, переиспользует ли движок KV общего начала промпта. "
-            "Ollama по нативному API тест не поддерживает"
+        self.test_prefix_cache_cb = QCheckBox("Кэш префикса")
+        add_test(
+            self.test_prefix_cache_cb,
+            "Проверяет, переиспользует ли движок KV общего начала промпта — это "
+            "экономит prefill на длинных системных промптах. Нужен "
+            "OpenAI-совместимый /v1; Ollama по нативному API тест не поддерживает.",
+            False
         )
-        self.test_prefix_cache_cb.setChecked(False)
-        tests_layout.addWidget(self.test_prefix_cache_cb)
 
         # Кнопка запуска
         self.start_button = QPushButton("Запустить бенчмарк")
@@ -554,18 +634,24 @@ class MainWindow(QMainWindow):
 
         # Таблица результатов
         self.results_table = QTableWidget()
-        self.results_table.setColumnCount(4)
+        self.results_table.setColumnCount(5)
         self.results_table.setHorizontalHeaderLabels([
-            "Параметр", "Значение", "Ед.изм.", "Разброс / примечание"
+            "Параметр", "Значение", "Ед.изм.", "Разброс / примечание", "Пояснение"
         ])
 
         header = self.results_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.results_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.results_table.verticalHeader().setVisible(False)
+        self.results_table.setWordWrap(True)
+        # Пояснение переносится по словам, и его высота зависит от итоговой ширины
+        # растянутой колонки — она известна только после раскладки, поэтому
+        # пересчитываем строки на каждое изменение ширины
+        header.sectionResized.connect(lambda *_: self.results_table.resizeRowsToContents())
 
         results_layout.addWidget(QLabel("Результаты бенчмарка:"))
         results_layout.addWidget(self.results_table)
@@ -581,6 +667,10 @@ class MainWindow(QMainWindow):
         self.send_to_api_btn.clicked.connect(self.send_results_to_api)
         self.send_to_api_btn.setEnabled(False)  # Активируется после завершения бенчмарка
         buttons_layout.addWidget(self.send_to_api_btn)
+
+        self.clear_results_btn = QPushButton("Очистить")
+        self.clear_results_btn.clicked.connect(self.clear_results)
+        buttons_layout.addWidget(self.clear_results_btn)
 
         results_layout.addLayout(buttons_layout)
 
@@ -619,6 +709,14 @@ class MainWindow(QMainWindow):
 
         # Кнопки
         history_buttons_layout = QHBoxLayout()
+
+        self.load_to_results_btn = QPushButton("Загрузить в результаты")
+        self.load_to_results_btn.setToolTip(
+            "Переносит выбранную строку на вкладку «Результаты», откуда её можно "
+            "отправить на портал"
+        )
+        self.load_to_results_btn.clicked.connect(self.load_history_row_to_results)
+        history_buttons_layout.addWidget(self.load_to_results_btn)
 
         self.compare_btn = QPushButton("Сравнить выбранные")
         self.compare_btn.clicked.connect(self.compare_selected_runs)
@@ -1027,7 +1125,14 @@ class MainWindow(QMainWindow):
             ("Пропускная с SO", fmt(results['throughput_so']), "ток/сек", ""),
         ]
 
-        if results.get('latency_stats'):
+        # Разброс есть только у свежего прогона; строка, поднятая из истории,
+        # приносит одни медианы — но показать их всё равно надо
+        latency_keys = ('ttft_short', 'ttft_prompt', 'prefill_tps', 'gen_tps', 'decode_tps')
+        if results.get('latency_stats') or any(results.get(k) for k in latency_keys):
+            decode_note = spread('decode_tps')
+            if not decode_note and results.get('decode_tps') is None:
+                decode_note = "движок отдаёт ответ пачками — замер пропущен"
+
             rows += [
                 ("TTFT, короткий промпт", fmt(results['ttft_short'], 3), "сек",
                  spread('ttft_short', 3)),
@@ -1038,7 +1143,7 @@ class MainWindow(QMainWindow):
                 ("Генерация (от начала запроса)", fmt(results['gen_tps']), "ток/сек",
                  spread('gen_tps')),
                 ("Декодирование (после TTFT)", fmt(results['decode_tps']), "ток/сек",
-                 spread('decode_tps') or "движок отдаёт ответ пачками — замер пропущен"),
+                 decode_note),
             ]
 
         if results.get('prefix_cache_status'):
@@ -1054,10 +1159,36 @@ class MainWindow(QMainWindow):
 
         self.results_table.setRowCount(len(rows))
         for i, (param, value, unit, note) in enumerate(rows):
+            hint = self.METRIC_HINTS.get(param, "")
             self.results_table.setItem(i, 0, QTableWidgetItem(param))
             self.results_table.setItem(i, 1, QTableWidgetItem(value))
             self.results_table.setItem(i, 2, QTableWidgetItem(unit))
             self.results_table.setItem(i, 3, QTableWidgetItem(note))
+
+            hint_item = QTableWidgetItem(hint)
+            hint_item.setForeground(QColor("#8be9fd"))
+            self.results_table.setItem(i, 4, hint_item)
+
+        self.results_table.resizeRowsToContents()
+
+    def clear_results(self):
+        """Очищает вкладку результатов"""
+        if self.current_results:
+            reply = QMessageBox.question(
+                self,
+                "Очистить результаты",
+                "Убрать текущие результаты из таблицы?\n\n"
+                "Уже сохранённое в CSV и отправленное на портал это не затронет — "
+                "строку всегда можно поднять обратно на вкладке «История»."
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self.current_results = None
+        self.current_config = None
+        self.results_table.setRowCount(0)
+        self.send_to_api_btn.setEnabled(False)
+        self.status_bar.showMessage("Результаты очищены")
 
     def save_results_to_csv(self):
         """Сохраняет результаты в CSV файл"""
@@ -1652,6 +1783,128 @@ class MainWindow(QMainWindow):
 
         dialog.exec()
 
+    def load_history_row_to_results(self):
+        """Поднимает выбранную строку истории на вкладку «Результаты»,
+        чтобы старый прогон можно было отправить на портал"""
+        selected_rows = sorted(set(idx.row() for idx in self.history_table.selectedIndexes()))
+
+        if len(selected_rows) != 1:
+            QMessageBox.warning(
+                self, "Загрузка",
+                "Выберите ровно одну строку истории"
+            )
+            return
+
+        row = selected_rows[0]
+
+        def cell(col):
+            item = self.history_table.item(row, col)
+            return item.text().strip() if item else ""
+
+        def num(col, cast=float):
+            """Пустая ячейка = тест не запускали, а не «получилось ноль»"""
+            try:
+                return cast(cell(col).replace(",", "."))
+            except ValueError:
+                return None
+
+        cache_status = cell(19)
+        from_tokens = re.search(r"(\d+)\s*ток", cache_status)
+
+        results = {
+            'seq_no_so': num(8),
+            'seq_so': num(9),
+            'par_no_so': num(10),
+            'par_so': num(11),
+            'throughput_no_so': num(12),
+            'throughput_so': num(13),
+            'ttft_short': num(14),
+            'ttft_prompt': num(15),
+            'prefill_tps': num(16),
+            'gen_tps': num(17),
+            'decode_tps': num(18),
+            'prefix_cache_status': cache_status,
+            'prefix_cache_hit': cache_status.lower().startswith("да"),
+            'prefix_cache_gain': num(20),
+            'prefix_cache_from_tokens': int(from_tokens.group(1)) if from_tokens else 0,
+            # В CSV лежат только медианы: разброса и точек по длине промпта там нет
+            'latency_stats': None,
+            'prefix_points': [],
+        }
+
+        # Портал принимает только ID справочников, а история хранит имена —
+        # то, чего в справочниках уже нет, отправить не выйдет
+        model_name = cell(2)
+        inference_name = cell(3)
+        gpu_names = [g.strip() for g in cell(6).split(",") if g.strip()]
+
+        model_id = next(
+            (m['id'] for m in self.api_manager.models if m['name'] == model_name), None
+        )
+        inference_id = next(
+            (i['id'] for i in self.api_manager.inference_types if i['name'] == inference_name), None
+        )
+
+        gpu_model_ids = []
+        unknown_gpu = []
+        for name in gpu_names:
+            gpu_id = next(
+                (g['id'] for g in self.api_manager.gpu_models if g['name'] == name), None
+            )
+            if gpu_id:
+                gpu_model_ids.append(gpu_id)
+            else:
+                unknown_gpu.append(name)
+
+        missing = []
+        if not model_id:
+            missing.append(f"модель «{model_name}»")
+        if not inference_id:
+            missing.append(f"движок инференса «{inference_name}»")
+        if unknown_gpu:
+            missing.append("GPU " + ", ".join(f"«{n}»" for n in dict.fromkeys(unknown_gpu)))
+
+        self.current_config = {
+            'inference': inference_name,
+            'inference_id': inference_id,
+            'model': model_name,
+            'model_id': model_id,
+            'base_url': self.base_url_edit.text(),
+            'launch': cell(4),
+            'gpu_count': num(5, int) or len(gpu_names),
+            'gpu_models': gpu_names,
+            'gpu_model_ids': gpu_model_ids,
+            'first_gpu_id': gpu_model_ids[0] if gpu_model_ids else None,
+            'api_key': self.api_key_edit.text(),
+            'description': cell(1),
+            'parallel': num(7, int) or 1,
+            'runs': self.runs_spin.value(),
+            'long_tokens': self.long_tokens_spin.value(),
+            # Версии инференса и флага Docker в CSV нет — при отправке уйдут пустыми
+            'inference_version': None,
+            'inference_version_id': None,
+            'is_docker': False,
+        }
+
+        self.current_results = results
+        self.update_results_table(results)
+        self.send_to_api_btn.setEnabled(not missing)
+        self.tab_widget.setCurrentIndex(1)
+
+        if missing:
+            self.status_bar.showMessage("Запуск загружен, но отправка недоступна")
+            QMessageBox.warning(
+                self, "Загрузка",
+                f"Запуск от {cell(0)} загружен в результаты, но отправить его на "
+                f"портал нельзя: в справочниках нет — {', '.join(missing)}.\n\n"
+                "Добавьте недостающее на вкладке «Справочники», отправьте изменения "
+                "на портал и загрузите строку заново."
+            )
+        else:
+            self.status_bar.showMessage(
+                f"Запуск от {cell(0)} загружен в результаты — можно отправлять на портал"
+            )
+
     def on_history_double_click(self, index):
         """Показывает детальную информацию о выбранном запуске"""
         row = index.row()
@@ -1984,6 +2237,13 @@ def main():
     QCheckBox::indicator:checked:hover {
         background-color: #ff79c6;
         border: 2px solid #ff79c6;
+    }
+
+    /* Подсказка под чекбоксом теста: приглушённая и с отступом под индикатор */
+    QLabel#test_hint {
+        color: #8b93b8;
+        font-size: 9pt;
+        padding-left: 30px;
     }
 
     /* Кнопки */
