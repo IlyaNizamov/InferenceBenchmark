@@ -1,6 +1,7 @@
 # LLM Inference Benchmark
 
 <p align="center">
+  <a href="https://github.com/IlyaNizamov/InferenceBenchmark/releases/latest"><img src="https://img.shields.io/github/v/release/IlyaNizamov/InferenceBenchmark?style=for-the-badge&color=blueviolet" alt="Релиз"/></a>
   <img src="https://img.shields.io/badge/Python-3.12+-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python"/>
   <img src="https://img.shields.io/badge/PyQt6-GUI-green?style=for-the-badge&logo=qt&logoColor=white" alt="PyQt6"/>
   <img src="https://img.shields.io/badge/LangChain-Framework-orange?style=for-the-badge" alt="LangChain"/>
@@ -9,6 +10,12 @@
 
 <p align="center">
   <b>Инструмент для бенчмаркинга производительности LLM моделей на различных движках инференса</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/IlyaNizamov/InferenceBenchmark/releases/latest">Скачать для Windows</a> ·
+  <a href="CHANGELOG.md">Что нового</a> ·
+  <a href="https://nizamov.school/benchmarks">Результаты тестов</a>
 </p>
 
 ---
@@ -248,6 +255,12 @@ false}`; движку, который такого поля не понимае�
 - Python 3.12+
 - Работающий сервер инференса (vLLM, Ollama или llama.cpp)
 
+### Готовая сборка для Windows
+
+Проще всего скачать `.exe` со страницы
+[Releases](https://github.com/IlyaNizamov/InferenceBenchmark/releases/latest) —
+Python и зависимости для него не нужны. Дальше — про запуск из исходников.
+
 ### Клонирование репозитория
 
 ```bash
@@ -292,16 +305,16 @@ python src/benchmark_gui.py
 
 ### Сборка исполняемого файла
 
-Для создания standalone-приложения:
+Конфигурация сборки лежит в `benchmark_gui.spec` — тем же файлом собирается
+и релизная версия на GitHub:
 
 ```bash
-pip install -U pyinstaller
-
-pyinstaller src/benchmark_gui.py --onefile --windowed --noconsole --hidden-import=langchain_openai --hidden-import=langchain_ollama --hidden-import=langchain --hidden-import=langchain_community --workpath build
+pip install -r requirements.txt
+pyinstaller benchmark_gui.spec --noconfirm --workpath build --distpath dist
 ```
-### Готовая сборка
 
-Можете скачать скомпилированную версию [здесь](dist/benchmark_gui.exe)
+Результат — `dist/benchmark_gui.exe`. В репозиторий он не коммитится: готовые
+сборки выкладываются в [релизы](https://github.com/IlyaNizamov/InferenceBenchmark/releases).
 
 ---
 
@@ -380,12 +393,33 @@ InferenceBenchmark/
 │   ├── prompts.py          # Тестовые сценарии и SO-схемы
 │   ├── metrics.py          # Медиана, перцентили, сводка по замерам
 │   ├── prefix_cache.py     # Тест кэша префикса через /v1 и /metrics
-│   └── logger_config.py    # Конфигурация логирования
+│   ├── streaming.py        # Прямые SSE-запросы в обход langchain
+│   ├── logger_config.py    # Конфигурация логирования
+│   └── version.py          # Версия приложения
+├── scripts/
+│   └── extract_changelog.py  # Описание релиза из CHANGELOG.md
+├── .github/workflows/
+│   └── release.yml         # Сборка exe и публикация релиза по тегу
+├── benchmark_gui.spec      # Конфигурация PyInstaller
 ├── requirements.txt        # Зависимости Python
 ├── pyproject.toml          # Описание пакета для Poetry
+├── CHANGELOG.md            # История версий
+├── RELEASING.md            # Как выпустить релиз
 ├── LICENSE                 # Лицензия Unlicense
 └── readme.md               # Документация
 ```
+
+---
+
+## Версии и релизы
+
+Проект следует [семантическому версионированию](https://semver.org/lang/ru/),
+изменения по версиям собраны в [CHANGELOG.md](CHANGELOG.md).
+
+Готовые сборки для Windows выкладываются на странице
+[Releases](https://github.com/IlyaNizamov/InferenceBenchmark/releases): пуш тега
+`vX.Y.Z` запускает сборку `.exe` на GitHub Actions и создаёт релиз с описанием
+из changelog. Порядок выпуска описан в [RELEASING.md](RELEASING.md).
 
 ---
 

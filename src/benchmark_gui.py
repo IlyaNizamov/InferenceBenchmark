@@ -29,6 +29,7 @@ from benchmark import (
     get_app_path,
 )
 from logger_config import configure_root_logger
+from version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -315,7 +316,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("LLM Benchmark GUI")
+        self.setWindowTitle(f"LLM Benchmark GUI {__version__}")
         self.setGeometry(100, 100, 1200, 800)
         self.setMinimumSize(900, 600)
 

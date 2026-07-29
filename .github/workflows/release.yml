@@ -1,0 +1,78 @@
+name: Release
+
+# Релиз выпускается пушем тега вида v0.4.0: GitHub собирает .exe на Windows
+# и прикрепляет его к релизу с описанием из CHANGELOG.md.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег для сборки, например v0.4.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Установить зависимости
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Определить версию
+        id: version
+        shell: bash
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          code_version=$(python -c "import sys; sys.path.insert(0, 'src'); import version; print(version.__version__)")
+          if [ "$version" != "$code_version" ]; then
+            echo "Тег $tag не совпадает с версией в src/version.py ($code_version)" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Проверить, что модули импортируются
+        run: python -c "import sys; sys.path.insert(0, 'src'); import benchmark, metrics, prefix_cache, prompts, streaming"
+
+      - name: Собрать exe
+        run: pyinstaller benchmark_gui.spec --noconfirm --workpath build --distpath dist
+
+      - name: Переименовать сборку
+        shell: bash
+        run: mv dist/benchmark_gui.exe "dist/InferenceBenchmark-${{ steps.version.outputs.tag }}-win64.exe"
+
+      - name: Подготовить описание релиза
+        shell: bash
+        run: python scripts/extract_changelog.py "${{ steps.version.outputs.version }}" > release-notes.md
+
+      - name: Опубликовать релиз
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            --title "${{ steps.version.outputs.tag }}" \
+            --notes-file release-notes.md \
+            "dist/InferenceBenchmark-${{ steps.version.outputs.tag }}-win64.exe"
+
+      - name: Сохранить сборку как артефакт
+        uses: actions/upload-artifact@v4
+        with:
+          name: InferenceBenchmark-${{ steps.version.outputs.tag }}-win64
+          path: dist/InferenceBenchmark-*.exe
+          retention-days: 14

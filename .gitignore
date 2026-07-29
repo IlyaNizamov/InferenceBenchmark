@@ -91,6 +91,9 @@ fabric.properties
 [Ll]ib64
 [Ll]ocal
 [Ss]cripts
+# Правило выше метит каталог Scripts внутри venv, но заодно прячет и наш
+# scripts/ со вспомогательными утилитами — возвращаем его обратно.
+!/scripts/
 pyvenv.cfg
 .venv
 pip-selfcheck.json
@@ -258,4 +261,9 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-/dist/benchmark_results.csv
+# Сборки PyInstaller: готовые .exe выкладываются в релизы, а не в репозиторий
+/dist/
+/build/
+
+# Результаты прогонов бенчмарка — локальные данные
+benchmark_results.csv
