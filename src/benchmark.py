@@ -128,7 +128,13 @@ class LLMBenchmark:
         'Декодирование (ток/сек)',
         'Кэш префикса',
         'Выигрыш кэша (x)',
+        'Версия инференса',
     ]
+
+    # Версия инференса стоит после метрик — только там её и можно было добавить,
+    # не сдвинув накопленную историю. Индекс нужен тем, кто выводит колонки
+    # списком: версию из перечисления метрик надо исключать
+    CSV_INFERENCE_VERSION_COL = CSV_HEADER.index('Версия инференса')
 
     def __init__(self, inference: str, model: str, base_url: str, launch: str,
                  gpu_count: int, gpu_models: list,
@@ -399,6 +405,7 @@ class LLMBenchmark:
                 num('decode_tps'),
                 results.get('prefix_cache_status', ''),
                 num('prefix_cache_gain', 1),
+                self.inference_version or '',
             ])
 
         logger.info("Результаты добавлены в %s", self.CSV_FILE)

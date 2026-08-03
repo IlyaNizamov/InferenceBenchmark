@@ -1228,6 +1228,68 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage(f"Ошибка сохранения: {str(e)}")
             QMessageBox.critical(self, "Ошибка", f"Не удалось сохранить результаты в CSV:\n{str(e)}")
 
+    def resolve_inference_version_id(self, inference_id, version_name, known_id=None):
+        """
+        Возвращает ID версии инференса на портале, создавая её при отсутствии
+
+        Комбобокс версии редактируемый, и напечатанная руками версия приходит
+        без ID — такой прогон раньше уезжал на портал вообще без версии.
+        Поэтому имя всегда сверяется со справочником, а незнакомая версия
+        заводится на портале сама.
+        """
+        version_name = (version_name or "").strip()
+        if not version_name:
+            return None
+
+        versions = self.api_manager.inference_versions
+
+        # ID из комбобокса верен только если он и правда указывает на это имя:
+        # текст мог измениться после выбора из списка
+        if known_id and any(
+            v.get('id') == known_id and v.get('version') == version_name for v in versions
+        ):
+            return known_id
+
+        for ver in versions:
+            if ver.get('inference') == inference_id and ver.get('version') == version_name:
+                logger.info("Версия инференса «%s» найдена в справочнике (ID: %s)",
+                            version_name, ver.get('id'))
+                return ver.get('id')
+
+        logger.info("Версии инференса «%s» нет в справочнике, создаю на портале", version_name)
+        created = self.api_manager.create_entry(
+            "inference-versions/", {"inference": inference_id, "version": version_name}
+        )
+        created_id = created.get('id') if isinstance(created, dict) else None
+
+        if not created_id:
+            logger.error("Не удалось создать версию инференса «%s»", version_name)
+            return None
+
+        logger.info("Создана версия инференса «%s» (ID: %s)", version_name, created_id)
+
+        # Держим справочник в актуальном виде: без этого следующая отправка
+        # создала бы версию заново, а в списке на «Параметрах» её бы не было.
+        # Поля добираем сами — состав ответа портала не гарантирован
+        inference_display = next(
+            (i['name'] for i in self.api_manager.inference_types if i['id'] == inference_id), ''
+        )
+        versions.append({
+            'id': created_id,
+            'inference': created.get('inference', inference_id),
+            'version': created.get('version', version_name),
+            'inference_display': created.get('inference_display', inference_display),
+        })
+        self.load_references_data()
+
+        # Список версий на «Параметрах» перезаполняем только если там выбран
+        # тот же движок — иначе подставили бы версию от чужого инференса
+        if self.inference_combo.currentData() == inference_id:
+            self.on_inference_changed(self.inference_combo.currentText())
+            self.inference_version_combo.setCurrentText(version_name)
+
+        return created_id
+
     def send_results_to_api(self):
         """Отправляет результаты в API"""
         if not self.current_results or not self.current_config:
@@ -1258,7 +1320,13 @@ class MainWindow(QMainWindow):
             if not inference_id:
                 raise Exception("ID типа инференса не найден в конфигурации. Пожалуйста, перезапустите бенчмарк.")
 
-            inference_version_id = self.current_config.get('inference_version_id')
+            inference_version_id = self.resolve_inference_version_id(
+                inference_id,
+                self.current_config.get('inference_version'),
+                self.current_config.get('inference_version_id'),
+            )
+            # Сохраняем найденный ID: повторная отправка не пойдёт в API заново
+            self.current_config['inference_version_id'] = inference_version_id
 
             # Формируем gpu_configs из списка ID GPU
             gpu_model_ids = self.current_config.get('gpu_model_ids', [])
@@ -1881,8 +1949,9 @@ class MainWindow(QMainWindow):
             'parallel': num(7, int) or 1,
             'runs': self.runs_spin.value(),
             'long_tokens': self.long_tokens_spin.value(),
-            # Версии инференса и флага Docker в CSV нет — при отправке уйдут пустыми
-            'inference_version': None,
+            # Версия хранится именем: ID найдётся или создастся при отправке.
+            # Флага Docker в CSV нет — уйдёт пустым
+            'inference_version': cell(LLMBenchmark.CSV_INFERENCE_VERSION_COL) or None,
             'inference_version_id': None,
             'is_docker': False,
         }
@@ -1922,19 +1991,24 @@ class MainWindow(QMainWindow):
         gpu_count = cell(5)
         gpu_models = cell(6)
         parallel = cell(7)
+        inference_version = cell(LLMBenchmark.CSV_INFERENCE_VERSION_COL)
 
         # Метрики выводим по CSV_HEADER: у старых записей часть колонок пустая,
         # такие строки просто пропускаем
         metric_lines = []
         for col in range(8, len(LLMBenchmark.CSV_HEADER)):
+            if col == LLMBenchmark.CSV_INFERENCE_VERSION_COL:
+                continue  # версия не метрика, она уходит в шапку
             value = cell(col)
             if value:
                 metric_lines.append(f"{LLMBenchmark.CSV_HEADER[col]}:  {value}")
 
+        engine = f"{inference} {inference_version}".strip()
+
         detail_text = (
             f"Дата и время:  {date_time}\n"
             f"Модель:  {model}\n"
-            f"Инференс:  {inference}\n"
+            f"Инференс:  {engine}\n"
             f"Описание:  {description}\n"
             f"\n"
             f"Параметры запуска:\n{launch_params}\n"
