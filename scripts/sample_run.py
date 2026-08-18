@@ -140,12 +140,25 @@ SAMPLE = {
         "context_scaling": {
             "status": "ok",
             "metrics": {"context_declared": 131072, "context_verified": 65536,
-                        "context_prefill_falloff": 1.96,
-                        "context_decode_falloff": 1.35},
+                        "context_prefill_falloff": 1.0601,
+                        "context_decode_falloff": 1.0513},
             "details": {
                 "context_source": "/props",
                 "slots": 1,
                 "stopped_reason": "",
+                # Падение приведено к удвоению длины, а отрезок замера
+                # и отношение концов лежат рядом: одно число без них нечитаемо
+                "falloff": {
+                    "prefill": {"ratio": 1.0601,
+                                 "raw": 1.2628,
+                                 "octaves": 4.0000,
+                                 "from_tokens": 4180, "to_tokens": 66880},
+                    "decode": {"ratio": 1.0513,
+                                "raw": 1.3505,
+                                "octaves": 6.0028,
+                                "from_tokens": 1043, "to_tokens": 66880},
+                },
+                "token_ratio": 1.0205,
                 "ladder": [1024, 4096, 16384, 65536, 131072],
                 "curves": [
                     {"target_tokens": 1024, "prompt_tokens": 1043, "ttft_s": 0.72,

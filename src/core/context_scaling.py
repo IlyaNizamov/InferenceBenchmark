@@ -30,9 +30,21 @@
 
 Лестница останавливается на первой упавшей точке. Дальше будет только хуже,
 а движок мог и не пережить запрос; продолжать значит молотить в мёртвый порт.
+
+Сравнимость прогонов держится на двух вещах. Первая — сетка длин: точки идут
+степенями двойки и от потолка не зависят, поэтому стог на 16384 токена выходит
+одной и той же длины у любого прогона, и прогоны с разным `--max-model-len`
+сравниваются по общему началу лестницы поточечно. Вторая — нормировка падения
+скорости на удвоение длины: отношение концов лестницы у прогонов с разным
+потолком мерено на разной дистанции и сравнению не подлежит.
+
+А вот подтверждённый контекст сравнивать между прогонами с разным потолком
+нельзя вовсе: это верхняя точка лестницы, то есть свойство настройки запуска,
+а не модели. Сравнивают его долю от заявленного — и кривые, а не одно число.
 """
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -55,9 +67,19 @@ logger = logging.getLogger(__name__)
 # потолок контекста это позволяет
 DEFAULT_LADDER: Tuple[int, ...] = (1024, 4096, 16384, 65536, 131072)
 
-# Точки выше этой доли потолка отбрасываются: под ответ нужно оставить место,
-# а движок у самой границы начинает вытеснять KV и мерить будет уже не то
-CONTEXT_SHARE = 0.9
+# Место, которое надо оставить в потолке под всё, что не стог: ответ модели
+# (100 токенов на замер декодирования, 64 на иголку), сам вопрос отдельным
+# сообщением, обёртка шаблона чата и погрешность оценки длины по символам.
+#
+# Раньше здесь стояла доля потолка — 0.9, — и она рушила сравнимость прогонов.
+# Точка 65536 на движке с `--max-model-len 65536` физически влезает: стог
+# недобирает до цели около 6%, то есть 61533 токена из 65536, плюс сотня
+# на ответ. Доля выбрасывала её целиком, лестница обрывалась на 16384,
+# верхние две трети контекста не мерились вовсе, а подтверждённый контекст
+# падал с 61533 до 15370 — и выглядел это как приговор модели, хотя было
+# артефактом отсечки. Запас в токенах такого не делает: он отсекает только
+# то, что действительно не влезает.
+TAIL_RESERVE_TOKENS = 256
 
 # Ответ на вопрос об иголке — это код и, в худшем случае, короткая фраза
 # вокруг него. Больше не нужно, а длинный ответ удлинял бы и без того долгий тест
@@ -84,6 +106,39 @@ MIN_DECODE_CHUNKS = 3
 MIN_DECODE_TIME = 0.05
 
 
+def point_fits(target: int,
+               context_limit: Optional[int] = None,
+               token_ratio: Optional[float] = None) -> bool:
+    """
+    Влезает ли точка лестницы в потолок контекста
+
+    Потолок неизвестен — влезает всё: границу тогда ставит бюджет времени,
+    а гадать о потолке нельзя.
+
+    Проверка двухступенчатая, и обе ступени нужны.
+
+    `token_ratio is None` — расширение ещё не замерено, и точка проверяется
+    по номиналу: цель просто не должна быть выше потолка. Запас под ответ здесь
+    не вычитается намеренно. Стог собирается ровно под цель, а оценка длины
+    по символам занижена (`CHARS_PER_TOKEN` в `core/haystack.py` подобран
+    с запасом в эту сторону) — на живом Qwen3 стог выходит на 6% короче
+    заказанного: 61533 токена вместо 65536. Требовать запас уже здесь значит
+    выбросить точку 65536 на движке с потолком 65536, то есть ровно ту, ради
+    которой лестница и строилась.
+
+    `token_ratio` задан — это отношение реальной длины промпта к заказанной,
+    замеренное на уже пройденных точках. Токенизатор, который рубит русский
+    текст мельче, даст стог длиннее цели, и тогда точка, прошедшая по номиналу,
+    уедет за потолок. Здесь и появляется запас под ответ: считаем ожидаемую
+    длину стога и требуем, чтобы после неё в потолке осталось место.
+    """
+    if not context_limit:
+        return True
+    if token_ratio is None:
+        return int(target) <= context_limit
+    return round(int(target) * token_ratio) + TAIL_RESERVE_TOKENS <= context_limit
+
+
 def extend_ladder(ladder: Sequence[int],
                   context_limit: Optional[int] = None) -> Tuple[int, ...]:
     """
@@ -100,9 +155,8 @@ def extend_ladder(ladder: Sequence[int],
     if not steps or not context_limit or steps[-1] < DEFAULT_LADDER[-1]:
         return tuple(steps)
 
-    cap = int(context_limit * CONTEXT_SHARE)
     top = steps[-1]
-    while top * 2 <= cap:
+    while point_fits(top * 2, context_limit):
         top *= 2
         steps.append(top)
     return tuple(steps)
@@ -117,18 +171,28 @@ def clip_ladder(ladder: Sequence[int],
     получает лестницу как есть, а границу тогда ставит бюджет времени.
     Гадать о потолке нельзя — заниженная догадка обрежет замер, завышенная
     отправит запрос за границу контекста.
+
+    Сетка длин при обрезке не меняется — только укорачивается. На этом держится
+    сравнимость прогонов: точки одной цели дают одинаковую длину промпта
+    в токенах, и прогоны с разным потолком сравниваются по общему началу
+    лестницы. Точка «по самому потолку» появляется единственным исключением —
+    когда не влезает даже нижняя ступень и мерить иначе нечего.
     """
     steps = extend_ladder(ladder, context_limit)
     if not steps or not context_limit:
         return steps
 
-    cap = int(context_limit * CONTEXT_SHARE)
-    kept = tuple(n for n in steps if n <= cap)
+    # Запас под ответ здесь не вычитается — это делает прогон по замеренному
+    # расширению стога. Иначе точка ровно по потолку выбрасывалась бы всегда
+    kept = tuple(n for n in steps if point_fits(n, context_limit))
     if kept:
         return kept
     # Контекст меньше нижней точки лестницы: мерить всё равно есть что,
-    # но только на том, что помещается
-    return (cap,) if cap > 0 else ()
+    # но только на том, что помещается. Точка выходит вне сетки степеней
+    # двойки и сравнима лишь с прогонами того же потолка — на таком контексте
+    # выбора нет
+    room = context_limit - TAIL_RESERVE_TOKENS
+    return (room,) if room > 0 else ()
 
 
 @dataclass
@@ -197,28 +261,100 @@ class ContextScalingResult:
         return max(lengths) if lengths else None
 
     @property
+    def token_ratio(self) -> Optional[float]:
+        """
+        Насколько реальный промпт длиннее заказанного — по пройденным точкам
+
+        Берётся максимум, а не среднее: по этому числу решается, влезет ли
+        следующая точка в потолок, и ошибаться тут надо в сторону осторожности.
+
+        `None` — точек ещё нет, замерять расширение нечем. Подставлять единицу
+        вместо этого нельзя: она отбросила бы нижнюю точку на движке, у которого
+        потолок ровно по ней, — а другого замера там всё равно не будет.
+        """
+        ratios = [p.prompt_tokens / p.target_tokens for p in self.points
+                  if p.target_tokens > 0 and p.prompt_tokens > 0]
+        return max(ratios) if ratios else None
+
+    @property
+    def prefill_falloff_stats(self) -> Optional["Falloff"]:
+        """Падение префилла вместе с отрезком, на котором оно замерено"""
+        return _falloff(self.points, "prefill_tps")
+
+    @property
     def prefill_falloff(self) -> Optional[float]:
-        """Во сколько раз префилл на последней успешной точке хуже первой"""
-        return _falloff([p.prefill_tps for p in self.points])
+        """Во сколько раз проседает префилл на каждое удвоение длины"""
+        stats = self.prefill_falloff_stats
+        return stats.ratio if stats else None
+
+    @property
+    def decode_falloff_stats(self) -> Optional["Falloff"]:
+        """То же для скорости выдачи токенов"""
+        return _falloff(self.points, "decode_tps")
 
     @property
     def decode_falloff(self) -> Optional[float]:
-        """То же для скорости выдачи токенов"""
-        return _falloff([p.decode_tps for p in self.points])
+        """Во сколько раз проседает генерация на каждое удвоение длины"""
+        stats = self.decode_falloff_stats
+        return stats.ratio if stats else None
 
 
-def _falloff(values: Sequence[Optional[float]]) -> Optional[float]:
+@dataclass
+class Falloff:
     """
-    Отношение первого замера к последнему: во сколько раз стало хуже
+    Падение скорости с длиной, приведённое к удвоению контекста
+
+    Отношение «первая точка к последней» само по себе несравнимо между
+    прогонами: у него разные концы. Лестница до 131072 токенов проходит пять
+    удвоений от 4096, обрезанная потолком 65536 — два, и 1.84 против 1.05
+    читается как «стало лучше», хотя означает «мерено на разной дистанции».
+    Поэтому в метрику идёт `ratio` — падение на одно удвоение длины, оно от
+    длины лестницы не зависит, — а `raw` и `octaves` остаются в деталях: по ним
+    видно, на чём считали, и из них при желании восстанавливается прежнее
+    отношение концов.
+    """
+
+    # Во сколько раз хуже становится на каждое удвоение длины контекста
+    ratio: float
+    # Ненормированное отношение первой измеренной точки к последней
+    raw: float
+    # На сколько удвоений растянут отрезок замера
+    octaves: float
+    from_tokens: int
+    to_tokens: int
+
+    def as_dict(self) -> Dict[str, float]:
+        """Для деталей прогона: отчёт показывает отрезок рядом с числом"""
+        return {
+            "ratio": self.ratio,
+            "raw": self.raw,
+            "octaves": self.octaves,
+            "from_tokens": self.from_tokens,
+            "to_tokens": self.to_tokens,
+        }
+
+
+def _falloff(points: Sequence["ContextPoint"], attr: str) -> Optional[Falloff]:
+    """
+    Падение метрики от первой измеренной точки к последней, на удвоение длины
 
     Меньше единицы — значит с длиной стало быстрее. Такое бывает (движок
-    прогревается, батч склеивается удачнее), и подменять результат единицей
-    нельзя: это скрыло бы аномалию замера.
+    прогревается, батч склеивается удачнее, спекулятивное декодирование
+    начинает угадывать чаще), и подменять результат единицей нельзя: это
+    скрыло бы аномалию замера.
     """
-    measured = [v for v in values if v]
+    measured = [p for p in points if getattr(p, attr) and p.prompt_tokens > 0]
     if len(measured) < 2:
         return None
-    return measured[0] / measured[-1]
+    first, last = measured[0], measured[-1]
+    raw = getattr(first, attr) / getattr(last, attr)
+    span = last.prompt_tokens / first.prompt_tokens
+    if span <= 1:
+        # Точки совпали по длине: приводить такое к удвоению нечем
+        return None
+    octaves = math.log2(span)
+    return Falloff(ratio=raw ** (1 / octaves), raw=raw, octaves=octaves,
+                   from_tokens=first.prompt_tokens, to_tokens=last.prompt_tokens)
 
 
 def segment_prefill_tps(previous: "ContextPoint",
@@ -404,6 +540,23 @@ class ContextScalingTester:
         started = time.perf_counter()
 
         for point_index, target in enumerate(steps, start=1):
+            # Лестница обрезана по потолку заранее, но по номиналу: реальный
+            # стог у чужого токенизатора выходит длиннее заказанного, и здесь
+            # цель проверяется ещё раз — уже по замеренному расширению
+            ratio = result.token_ratio
+            if not point_fits(target, context_limit, ratio):
+                # Единица на случай, когда точек ещё нет: лестница обрезана
+                # по номиналу, так что сюда без замеров попасть нечем, но
+                # падать на `None` в арифметике причины отказа тем более незачем
+                predicted = round(target * (ratio or 1.0))
+                result.stopped_reason = (
+                    f"точка {target} ток. не влезает в потолок {context_limit} ток.: "
+                    f"по пройденным точкам стог на неё выйдет около {predicted} ток., "
+                    f"а под ответ надо оставить ещё {TAIL_RESERVE_TOKENS} ток."
+                )
+                report(f"Лестница остановлена — {result.stopped_reason}")
+                break
+
             elapsed = time.perf_counter() - started
             estimate = estimate_point_seconds(target, result.points,
                                               overhead_s, prefill_tps)
@@ -518,31 +671,53 @@ class ContextScalingTester:
 
         verified = result.context_verified
         declared = result.context_declared
+        last = result.points[-1]
+        top = result.ladder[-1] if result.ladder else 0
 
         # Лестница дошла до конца сама или её оборвали. Это решающее различие:
         # «подтверждено 15356 из 262144» звучит как потеря информации, хотя
         # на укороченной лестнице означает только, что дальше не проверяли
-        exhausted = result.points[-1].all_found and not result.stopped_reason
+        exhausted = last.all_found and not result.stopped_reason
+
+        # Доля от заявленного — единственное, чем подтверждённый контекст
+        # сравнивается между прогонами с разным потолком: сами токены
+        # сравнивать нельзя, это верхняя точка лестницы, а не предел модели
+        share = (f" ({verified / declared:.0%} заявленного)"
+                 if verified and declared else "")
 
         if verified is None:
             report("Иголка не нашлась ни на одной длине сразу на трёх глубинах. "
                    "На короткой точке это означает сломанный промпт, а не модель")
+        elif not last.all_found:
+            # Вот это и есть настоящее расхождение с заявленным: длину движок
+            # принял, а информацию из неё модель уже не достала
+            report(f"Подтверждено {verified} ток.{share}, но на {last.prompt_tokens} ток. "
+                   f"иголка нашлась только на {last.found_count} глубинах "
+                   f"из {len(last.probes)}: контекст формально принимается, "
+                   "а информация из него извлекается уже не вся")
+        elif exhausted and declared and not point_fits(top * 2, declared):
+            report(f"Подтверждённый контекст {verified} ток.{share} — иголка "
+                   "найдена на всех проверенных глубинах. Это верхняя точка "
+                   "лестницы: следующее удвоение не влезает в потолок движка, "
+                   "то есть предел здесь у настройки запуска, а не у модели")
         elif exhausted:
-            report(f"Подтверждённый контекст {verified} ток. — иголка найдена "
+            report(f"Подтверждённый контекст {verified} ток.{share} — иголка найдена "
                    "на всех проверенных глубинах. Это верхняя точка лестницы, "
                    "а не предел модели: выше не проверяли")
-        elif declared and verified < declared * CONTEXT_SHARE:
-            report(f"Заявлено {declared} ток., подтверждено {verified} ток.: "
-                   "контекст формально принимается, но информация из него "
-                   "извлекается уже не вся")
         else:
-            report(f"Подтверждённый контекст {verified} ток. — "
-                   "иголка найдена на всех проверенных глубинах")
+            report(f"Подтверждённый контекст {verified} ток.{share} — иголка найдена "
+                   "на всех проверенных глубинах; выше лестница не пошла "
+                   f"({result.stopped_reason})")
 
-        if result.prefill_falloff:
-            report(f"Префилл упал в {result.prefill_falloff:.2f} раза от первого "
-                   f"отрезка лестницы к последнему, декодирование — "
-                   f"в {_fmt(result.decode_falloff, 2)} раза")
+        stats = result.prefill_falloff_stats
+        if stats:
+            decode = result.decode_falloff_stats
+            report(f"На каждое удвоение длины префилл проседает "
+                   f"в {stats.ratio:.2f} раза, декодирование — "
+                   f"в {_fmt(decode.ratio if decode else None, 2)} раза "
+                   f"(замерено на отрезке {stats.from_tokens} → "
+                   f"{stats.to_tokens} ток., это {stats.octaves:.1f} удвоения; "
+                   f"от конца к концу префилл упал в {stats.raw:.2f} раза)")
 
     def close(self):
         """Закрывает HTTP-сессию, если клиент создавали здесь"""
@@ -566,6 +741,21 @@ def _duration(seconds: float) -> str:
     if seconds < 90:
         return f"{seconds:.0f} с"
     return f"{seconds / 60:.1f} мин"
+
+
+def falloff_details(result: ContextScalingResult) -> Dict[str, object]:
+    """
+    Как считалось падение скорости: отрезок замера и отношение концов
+
+    В метрику уходит одно число — падение на удвоение длины, — и по нему
+    не видно, на чём его считали. Отчёт обязан это показать: два прогона
+    с одинаковым числом могли пройти два удвоения и пять.
+    """
+    return {
+        name: stats.as_dict() if stats else None
+        for name, stats in (("prefill", result.prefill_falloff_stats),
+                            ("decode", result.decode_falloff_stats))
+    }
 
 
 def curves(result: ContextScalingResult) -> List[Dict[str, object]]:

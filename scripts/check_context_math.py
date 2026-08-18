@@ -25,12 +25,15 @@ sys.stderr.reconfigure(encoding="utf-8")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from core.context_scaling import (  # noqa: E402
-    CONTEXT_SHARE,
+    TAIL_RESERVE_TOKENS,
     ContextPoint,
+    ContextScalingResult,
     ContextScalingTester,
     clip_ladder,
     estimate_point_seconds,
     extend_ladder,
+    falloff_details,
+    point_fits,
     segment_prefill_tps,
 )
 from core.engine_info import _positive_int, root_url  # noqa: E402
@@ -135,25 +138,51 @@ assert extend_ladder((1024, 4096), context_limit=0) == (1024, 4096), \
 assert clip_ladder((1024, 4096, 16384, 65536, 131072)) == \
     (1024, 4096, 16384, 65536, 131072), "без потолка ничего не обрезается"
 
-# Потолок проверенного llama.cpp: 0.9 × 262144 = 235929, удвоение до 262144
-# не помещается, и лестница остаётся базовой
+# Потолок проверенного llama.cpp: базовая лестница помещается целиком,
+# а сверху достраивается ещё одно удвоение — ровно по потолку
 assert clip_ladder((1024, 4096, 16384, 65536, 131072), context_limit=262144) == \
-    (1024, 4096, 16384, 65536, 131072), "на 262144 ток. помещается вся базовая лестница"
-ok("на потолке 262144 ток. лестница остаётся базовой")
+    (1024, 4096, 16384, 65536, 131072, 262144), \
+    "на 262144 ток. помещается и точка ровно по потолку"
+ok("на потолке 262144 ток. лестница достраивается до самого потолка")
+
+# Главная проверка отсечки: точка, равная потолку, обязана остаться. Стог
+# собирается ровно под цель и выходит короче заказанного, так что в потолок
+# он влезает. Прежняя отсечка по доле 0.9 выбрасывала её и обрывала лестницу
+# на 16384 — подтверждённый контекст падал вчетверо на ровном месте
+assert clip_ladder((1024, 4096, 16384, 65536, 131072), context_limit=65536) == \
+    (1024, 4096, 16384, 65536), "точка ровно по потолку обязана остаться"
+ok("на потолке 65536 ток. точка 65536 остаётся в лестнице")
 
 assert clip_ladder((1024, 4096, 16384, 65536, 131072), context_limit=32768) == \
-    (1024, 4096, 16384), "0.9 × 32768 = 29491, точка 65536 не помещается"
-assert 65536 > 32768 * CONTEXT_SHARE and 16384 < 32768 * CONTEXT_SHARE, \
-    "граница проходит именно по доле потолка, а не по самому потолку"
-ok("точки выше 0.9 потолка отбрасываются: под ответ нужно место")
+    (1024, 4096, 16384), "точка 65536 выше потолка 32768 и не помещается"
+ok("точки выше самого потолка отбрасываются")
 
-assert clip_ladder((1024, 4096), context_limit=1024) == (921,), \
-    "в крошечный контекст не влезает даже нижняя точка"
-ok("контекст меньше нижней точки даёт одну точку по самому потолку")
+assert clip_ladder((1024, 4096), context_limit=1024) == (1024,), \
+    "точка ровно по потолку помещается и здесь"
+assert clip_ladder((1024, 4096), context_limit=600) == (600 - TAIL_RESERVE_TOKENS,), \
+    "в контекст меньше нижней точки лестницы влезает только он сам без запаса"
+ok("контекст меньше нижней точки даёт одну точку по потолку минус запас")
 
-assert clip_ladder((1024, 4096, 16384, 65536, 131072), context_limit=1048576)[-1] == 524288, \
+# Сетка длин от потолка не зависит: у прогонов с разным `--max-model-len`
+# лестницы отличаются только длиной, а общие точки совпадают. На этом
+# и держится сравнимость прогонов — сравнивают общее начало, а не верхнюю точку
+squat = clip_ladder((1024, 4096, 16384, 65536, 131072), context_limit=65536)
+tall = clip_ladder((1024, 4096, 16384, 65536, 131072), context_limit=262144)
+assert tall[:len(squat)] == squat, (squat, tall)
+ok("лестницы разных потолков совпадают по общему началу: точки сравнимы")
+
+# Замеренное расширение стога: точка по номиналу проходит, а по замеру — нет
+assert point_fits(65536, 65536), "по номиналу точка ровно по потолку проходит"
+assert point_fits(65536, 65536, 0.939), \
+    "замеренное на живом Qwen3 расширение 0.939 оставляет запас под ответ"
+assert not point_fits(65536, 65536, 1.10), \
+    "токенизатор, дающий стог длиннее цели, обязан отбросить точку"
+assert point_fits(131072, None), "без потолка влезает всё"
+ok("проверка потолка двухступенчатая: номинал, затем замеренное расширение")
+
+assert clip_ladder((1024, 4096, 16384, 65536, 131072), context_limit=1048576)[-1] == 1048576, \
     "лестница обязана достраиваться удвоением, пока хватает контекста"
-ok("на контексте в миллион токенов лестница достраивается удвоением до 524288")
+ok("на контексте в миллион токенов лестница достраивается удвоением до 1048576")
 
 
 print("Скорость префилла на отрезке между точками")
@@ -207,10 +236,14 @@ class FakeClient:
     base_url = "http://фиктивный-движок/v1"
 
     def __init__(self, fail_from=None, network_from=None, tps=2000.0,
-                 seconds_per_token=0.0):
+                 seconds_per_token=0.0, token_scale=1.0):
         self.fail_from = fail_from
         self.network_from = network_from
         self.tps = tps
+        # Во сколько раз токенизатор движка мельче того, под который подобрана
+        # оценка длины по символам. Больше единицы — стог выходит длиннее
+        # заказанного, и точка, влезавшая по номиналу, за потолок уедет
+        self.token_scale = token_scale
         # Заглушка отвечает мгновенно, и бюджет времени на ней не проверить:
         # оценка остатка строится по реально потраченному времени. Для той
         # одной проверки запрос притормаживается пропорционально длине
@@ -221,7 +254,7 @@ class FakeClient:
         prompt = messages[0]["content"]
         # Длина в токенах оценивается так же, как её оценивает сборщик стога:
         # заглушке важно лишь, чтобы числа росли с длиной промпта
-        tokens = max(1, round(len(prompt) / 2.9))
+        tokens = max(1, round(len(prompt) / 2.9 * self.token_scale))
         self.calls.append((tokens, options.max_tokens, prompt[:40]))
         if self.seconds_per_token:
             time.sleep(tokens * self.seconds_per_token)
@@ -276,8 +309,54 @@ ok("все двенадцать запросов ушли с разными ан
 
 assert result.prefill_falloff is not None and result.prefill_falloff > 1.0, \
     f"префилл обязан падать с длиной: {result.prefill_falloff}"
-ok(f"падение префилла посчитано: {result.prefill_falloff:.2f}x, "
-   f"генерации — {result.decode_falloff:.2f}x")
+stats = result.prefill_falloff_stats
+assert stats.from_tokens < stats.to_tokens and stats.octaves > 1, stats
+assert abs(stats.ratio ** stats.octaves - stats.raw) < 1e-9, \
+    "приведённое к удвоению число обязано восстанавливать отношение концов"
+ok(f"падение префилла на удвоение: {result.prefill_falloff:.2f}x, "
+   f"генерации — {result.decode_falloff:.2f}x "
+   f"(отрезок {stats.from_tokens} → {stats.to_tokens} ток., "
+   f"{stats.octaves:.1f} удвоения, от конца к концу {stats.raw:.2f}x)")
+
+details = falloff_details(result)
+assert set(details) == {"prefill", "decode"}, details
+assert details["prefill"]["octaves"] == stats.octaves, details
+ok("отрезок замера уходит в детали прогона: одно число без него нечитаемо")
+
+# То самое свойство, ради которого падение и нормируется. Кривая падает ровно
+# вдвое на каждое удвоение длины; лестницы разной длины обязаны дать одно
+# и то же число, хотя отношение концов у них разное. Без нормировки прогон
+# с потолком 65536 показывал 1.05, а тот же движок с потолком 262144 — 1.84,
+# и «стало лучше» читалось там, где просто мерили короче
+def _power_points(lengths):
+    """Точки с идеальным степенным падением: вдвое на удвоение длины"""
+    return [ContextPoint(target_tokens=n, prompt_tokens=n, probes=[],
+                         ttft=1.0, prefill_tps=1000.0 * 1024 / n,
+                         decode_tps=100.0 * 1024 / n)
+            for n in lengths]
+
+squat = ContextScalingResult(points=_power_points([1024, 4096]))
+tall = ContextScalingResult(points=_power_points([1024, 4096, 16384, 65536]))
+assert abs(squat.prefill_falloff_stats.raw - 4.0) < 1e-9, squat.prefill_falloff_stats
+assert abs(tall.prefill_falloff_stats.raw - 64.0) < 1e-9, tall.prefill_falloff_stats
+assert abs(squat.prefill_falloff - 2.0) < 1e-9 and abs(tall.prefill_falloff - 2.0) < 1e-9, \
+    (squat.prefill_falloff, tall.prefill_falloff)
+assert abs(squat.decode_falloff - tall.decode_falloff) < 1e-9
+ok("лестницы на 2 и 6 удвоений дают отношение концов 4x и 64x, "
+   "а падение на удвоение — одно и то же 2.00x: числа сравнимы")
+
+one = ContextScalingResult(points=_power_points([4096]))
+assert one.prefill_falloff is None, "по одной точке падение не считается"
+flat = ContextScalingResult(points=_power_points([4096, 4096]))
+assert flat.prefill_falloff is None, \
+    "точки одной длины к удвоению не приводятся: делить на ноль удвоений нечем"
+ok("одна точка и точки одной длины падения не дают: приводить не к чему")
+
+assert result.token_ratio is not None and 0.8 < result.token_ratio < 1.2, \
+    f"расширение стога у заглушки должно быть около единицы: {result.token_ratio}"
+assert ContextScalingResult().token_ratio is None, \
+    "без пройденных точек расширение неизвестно, и подставлять единицу нельзя"
+ok(f"расширение стога замерено по пройденным точкам: {result.token_ratio:.3f}")
 
 repeat = ContextScalingTester("", "", client=FakeClient()).run(
     "прогон", ladder=ladder, context_limit=262144, overhead_s=0.9)
@@ -307,6 +386,24 @@ assert len(lost.points) == 1 and not lost.available, \
     "обрыв связи обязан пометить результат недоступным"
 assert lost.error, "причина обрыва обязана дойти до результата"
 ok(f"обрыв связи помечает результат недоступным: {lost.stopped_reason}")
+
+
+print("Остановка по потолку контекста")
+
+# Токенизатор движка рубит текст на 35% мельче, чем считает оценка по символам:
+# точка 16384 по номиналу в потолок 20000 влезает, а реальным стогом — нет.
+# Ловится это только замером на пройденных точках, и отбросить точку обязан
+# сам тест: движок на такой запрос ответит отказом и уронит лестницу
+fat = FakeClient(token_scale=1.35)
+capped = ContextScalingTester("", "", client=fat).run(
+    "прогон", ladder=(1024, 4096, 16384), context_limit=20000, overhead_s=0.9)
+assert len(capped.points) == 2, f"пройдено точек {len(capped.points)}"
+assert "не влезает в потолок" in capped.stopped_reason, capped.stopped_reason
+assert capped.available and not capped.error, "это не отказ движка, а решение теста"
+# Восемь запросов на две точки и ни одного на третью
+assert len(fat.calls) == 8, f"запросов {len(fat.calls)}"
+assert capped.token_ratio > 1.3, capped.token_ratio
+ok(f"стог длиннее заказанного обрывает лестницу до запроса: {capped.stopped_reason}")
 
 
 print("Бюджет времени")

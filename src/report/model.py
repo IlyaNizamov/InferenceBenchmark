@@ -360,8 +360,34 @@ def _metric_note(metric: MetricSpec, data: Dict, values: Dict[str, object]) -> s
         source = _details(data, "context_scaling").get("context_source")
         return f"прочитано у движка: {source}" if source else ""
     if key == "context_verified":
-        curves = _details(data, "context_scaling").get("curves") or []
-        return f"проверено точек лестницы: {len(curves)}" if curves else ""
+        details = _details(data, "context_scaling")
+        curves = details.get("curves") or []
+        if not curves:
+            return ""
+        note = f"проверено точек лестницы: {len(curves)}"
+        # Доля от заявленного — единственное, чем это число сравнивается
+        # с другим прогоном: сами токены упираются в потолок движка, то есть
+        # в настройку запуска, а не в предел модели
+        verified = _number(values.get("context_verified"))
+        declared = _number(values.get("context_declared"))
+        if verified and declared:
+            note = f"{verified / declared:.0%} заявленного, {note}"
+        return note
+
+    if key in ("context_prefill_falloff", "context_decode_falloff"):
+        name = "prefill" if key.endswith("prefill_falloff") else "decode"
+        stats = _details(data, "context_scaling").get("falloff") or {}
+        stats = stats.get(name) if isinstance(stats, dict) else None
+        if not isinstance(stats, dict):
+            return ""
+        octaves = _number(stats.get("octaves"))
+        raw = _number(stats.get("raw"))
+        if octaves is None or raw is None:
+            return ""
+        return (f"на отрезке {int(stats.get('from_tokens') or 0)} → "
+                f"{int(stats.get('to_tokens') or 0)} ток. — это "
+                f"{format_number(octaves, 1)} удвоения, от конца к концу "
+                f"{format_number(raw, 2)}x")
 
     if key == "agent_cache_reuse" and values.get("agent_cache_reuse") is None:
         return CACHED_TOKENS_HINT
@@ -879,6 +905,28 @@ def _context_section(data: Dict, values: Dict[str, object], theme: Theme) -> Sec
     stopped = details.get("stopped_reason")
     if stopped:
         section.blocks.append(Note(f"Лестница остановлена: {stopped}", NOTE_INFO))
+
+    # Лестница дошла до потолка движка и остановилась сама. Без этой заметки
+    # подтверждённый контекст читается как предел модели, хотя предел здесь
+    # у ключа запуска: следующая точка сетки просто не влезла бы.
+    #
+    # Верхняя точка берётся из пройденных, а не из запланированной лестницы:
+    # оборванный прогон оставляет в `ladder` длины, до которых дело не дошло,
+    # и заметка обещала бы замер, которого не было
+    ladder = [int(n) for n in (details.get("ladder") or []) if _number(n)]
+    reached = [int(c.get("target_tokens") or 0) for c in points
+               if _number(c.get("target_tokens"))]
+    declared = _number(values.get("context_declared"))
+    if ladder and reached and declared and not stopped and ladder[-1] == reached[-1]:
+        top = reached[-1]
+        if top * 2 > declared:
+            section.blocks.append(Note(
+                f"Верхняя точка лестницы — {top} ток.: следующее удвоение "
+                f"({top * 2} ток.) в заявленный потолок {int(declared)} ток. "
+                "уже не влезает. Подтверждённый контекст здесь ограничен "
+                "настройкой запуска движка, а не моделью — с прогоном на другом "
+                "потолке его сравнивают долей от заявленного и кривыми выше, "
+                "а не самими токенами.", NOTE_INFO))
 
     slots = details.get("slots")
     if slots and int(slots or 0) > 1:
@@ -1517,12 +1565,61 @@ def _ranked(views: Sequence[_RunView], key: str,
     return sorted(pairs, key=lambda pair: pair[1], reverse=not lower_is_better)
 
 
+def _ladder_tops(views: Sequence[_RunView]) -> List[Tuple[str, int, int]]:
+    """
+    Докуда дошла лестница и каким был заявленный потолок — по каждому прогону
+
+    Берётся пройденная длина, а не запланированная: лестницу режет и потолок
+    движка, и бюджет времени, и упавшая точка, — а подтверждённый контекст
+    равен именно пройденному.
+    """
+    tops: List[Tuple[str, int, int]] = []
+    for view in views:
+        details = _details(view.data, "context_scaling")
+        reached = [_number(c.get("prompt_tokens")) for c in (details.get("curves") or [])
+                   if isinstance(c, dict) and _number(c.get("prompt_tokens"))]
+        ladder = [n for n in (details.get("ladder") or []) if _number(n)]
+        top = int(reached[-1]) if reached else (int(ladder[-1]) if ladder else 0)
+        declared = _number(view.metrics.get("context_declared"))
+        if top:
+            tops.append((view.label, top, int(declared or 0)))
+    return tops
+
+
+def _ladders_differ(views: Sequence[_RunView]) -> str:
+    """
+    Лестницы прогонов кончились на разной длине — и почему это важно
+
+    Подтверждённый контекст равен верхней точке лестницы, а её ставит потолок
+    движка. Прогоны с разным `--max-model-len` дают тут разные числа при
+    одинаково исправной модели, и столбики рядом читаются как приговор одной
+    из сборок. Возвращается текст предупреждения или пустая строка.
+    """
+    tops = _ladder_tops(views)
+    if len(tops) < 2 or len({top for _label, top, _declared in tops}) == 1:
+        return ""
+    listing = ", ".join(f"{label} — до {top} ток. при заявленных {declared}"
+                        if declared else f"{label} — до {top} ток."
+                        for label, top, declared in tops)
+    return ("Лестницы кончились на разной длине, и подтверждённый контекст "
+            f"это просто их верхняя точка: {listing}. Сравнивать эти токены "
+            "между собой нельзя: где кончилась лестница, решили потолок движка "
+            "и бюджет времени, а не модель. Сравнимы доля подтверждённого "
+            "от заявленного и кривые лестниц ниже — сетка длин у прогонов "
+            "общая, и точки одной длины сопоставляются напрямую.")
+
+
 def _comparison_cards(views: Sequence[_RunView]) -> List[Card]:
     """Крупные цифры сводки: кто победил по каждой ключевой метрике"""
     cards: List[Card] = []
+    mismatch = _ladders_differ(views)
     for key, title, unit, _note in CARD_METRICS:
         spec = METRICS_BY_KEY.get(key)
         if spec is None:
+            continue
+        # Победителя по несравнимой метрике не объявляем вовсе: крупная цифра
+        # в шапке — самое сильное утверждение отчёта, и здесь она была бы ложью
+        if key == "context_verified" and mismatch:
             continue
         ranked = _ranked(views, key, spec.lower_is_better)
         if not ranked:
@@ -1546,6 +1643,7 @@ def _comparison_bars_section(views: Sequence[_RunView], theme: Theme) -> Section
              "«лучше», написано у заголовка: у скоростей больше, у времени "
              "ожидания меньше.")
 
+    mismatch = _ladders_differ(views)
     for key, title, unit, _note in CARD_METRICS:
         spec = METRICS_BY_KEY.get(key)
         if spec is None:
@@ -1566,6 +1664,10 @@ def _comparison_bars_section(views: Sequence[_RunView], theme: Theme) -> Section
             better=BETTER_DOWN if spec.lower_is_better else BETTER_UP,
             y_label=spec.unit or unit, y_digits=spec.digits,
             title=title, note=spec.hint))
+        # Сами столбики остаются: это факт замера. Рядом с ними — чем этот
+        # факт ограничен, иначе разная высота читается как разное качество
+        if key == "context_verified" and mismatch:
+            section.blocks.append(Note(mismatch, NOTE_WARN))
     return section
 
 
@@ -1676,7 +1778,11 @@ def _comparison_ladders_section(views: Sequence[_RunView],
         title="Лестницы длин", anchor="ladders",
         lead="Кривые прогонов наложены друг на друга. Расходящиеся кривые "
              "и есть ответ на вопрос, что дала смена параметров запуска: "
-             "по одной точке этого не видно.")
+             "по одной точке этого не видно. Сетка длин у прогонов общая, "
+             "поэтому точки одной длины сравниваются напрямую даже когда "
+             "лестницы кончились в разных местах; по той же причине падение "
+             "скорости в таблицах приведено к одному удвоению длины, а не "
+             "взято отношением концов лестницы.")
 
     wanted = (
         ("decode_tps", "Скорость генерации по длине контекста", "ток/сек", 1,
