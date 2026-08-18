@@ -215,10 +215,15 @@ def main(argv=None) -> int:
     # результат подставляется в каждый замер как есть
     bandwidth = None
     if settings.memory_bench:
-        from core.memory_bench import measure_memory_bandwidth
+        from core.memory_bench import scan_thread_scaling
 
         logger.info("Замер скорости ОЗУ (несколько секунд, до приёма запросов)...")
-        bandwidth = measure_memory_bandwidth()
+        # Развёртка по числу потоков, а не один замер на всех ядрах: пики
+        # у операций разные — копирование упирается в контроллер раньше
+        # чтения, и снятая целиком «лучшая по копированию» попытка занижала
+        # чтение. Заодно по форме кривой видно число каналов памяти. Стоит
+        # это секунды: точек пять-шесть, и каждая укладывается в секунду
+        bandwidth = scan_thread_scaling()
         if bandwidth.error:
             logger.warning("Скорость ОЗУ не измерена: %s. Прогоны пойдут "
                            "без неё", bandwidth.error)

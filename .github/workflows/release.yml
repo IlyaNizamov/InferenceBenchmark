@@ -46,8 +46,11 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # Список обязан покрывать все модули пакетов: сломанный импорт в том,
+      # что сюда не попало, вылезет только на PyInstaller, а то и в готовом
+      # exe у пользователя. Тот же список лежит в CLAUDE.md как быстрый смоук
       - name: Проверить, что модули импортируются
-        run: python -c "import sys; sys.path.insert(0, 'src'); import core.registry, core.latency, core.throughput, core.prefill, core.prefix_cache, core.streaming, core.metrics, core.prompts, runner.run, runner.result, storage.csv_store, storage.portal"
+        run: python -c "import sys; sys.path.insert(0, 'src'); import core.registry, core.context, core.latency, core.throughput, core.prefill, core.prefix_cache, core.engine_info, core.sampling, core.environment, core.hardware, core.spd, core.umc, core.memory_bench, core.haystack, core.context_scaling, core.quality, core.quality_cases, core.agent_trajectory, core.trajectory_data, core.express, core.streaming, core.metrics, core.prompts, runner.run, runner.result, report.model, report.charts, report.webpage, report.html, storage.csv_store, storage.db, storage.references, storage.portal, logger_config, version"
 
       - name: Собрать exe
         run: pyinstaller benchmark_gui.spec --noconfirm --workpath build --distpath dist
