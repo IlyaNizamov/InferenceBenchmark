@@ -4,6 +4,7 @@
 
 import logging
 import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 
@@ -62,20 +63,41 @@ def get_logger(name: str = None) -> logging.Logger:
     return logging.getLogger(name)
 
 
+# Сколько лога держать на диске. Один прогон с лестницей длин пишет сотни
+# строк, и разбирать по ним упавший движок приходится уже задним числом:
+# трёх файлов по пять мегабайт хватает на десятки прогонов
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUPS = 3
+
+
 def configure_root_logger(level: int = logging.INFO, log_file: Path = None):
     """
     Настраивает корневой логгер для всего приложения
+
+    Файл дописывается, а не перезаписывается: разбирать, на каком тесте
+    отвалился движок, приходится после того, как окно уже закрыли, — а
+    консоль к этому времени не сохранилась. Ротация не даёт логу расти
+    бесконечно.
 
     Args:
         level: уровень логирования
         log_file: путь к файлу для записи логов (опционально)
     """
+    handlers = [logging.StreamHandler(sys.stdout)]
+
+    if log_file:
+        try:
+            handlers.append(RotatingFileHandler(
+                log_file, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS,
+                encoding='utf-8'))
+        except OSError as e:
+            # Каталог только для чтения или файл занят — приложение всё равно
+            # обязано подняться: лог в консоли останется
+            print(f"Лог в файл {log_file} не пишется: {e}", file=sys.stderr)
+
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            *([] if not log_file else [logging.FileHandler(log_file, encoding='utf-8')])
-        ]
+        handlers=handlers,
     )

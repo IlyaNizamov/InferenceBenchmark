@@ -47,7 +47,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Проверить, что модули импортируются
-        run: python -c "import sys; sys.path.insert(0, 'src'); import benchmark, metrics, prefix_cache, prompts, streaming"
+        run: python -c "import sys; sys.path.insert(0, 'src'); import core.registry, core.latency, core.throughput, core.prefill, core.prefix_cache, core.streaming, core.metrics, core.prompts, runner.run, runner.result, storage.csv_store, storage.portal"
 
       - name: Собрать exe
         run: pyinstaller benchmark_gui.spec --noconfirm --workpath build --distpath dist

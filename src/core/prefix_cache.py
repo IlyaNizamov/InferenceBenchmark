@@ -10,6 +10,10 @@
 и упирается в `block_size`: если страница attention раздута, короткий префикс
 в кэш просто не попадает.
 
+Скорость самого prefill здесь больше не считается: холодный TTFT для этого
+не годится, в нём слишком много постоянных накладных расходов. Число даёт
+модуль `prefill.py` — по наклону прямой на лестнице длин.
+
 Работает с любым движком, у которого есть `/v1/chat/completions` (vLLM,
 llama.cpp, SGLang, TGI). Ollama по нативному API сюда не подходит — для неё
 нужен её OpenAI-совместимый эндпоинт.
@@ -18,12 +22,13 @@ llama.cpp, SGLang, TGI). Ollama по нативному API сюда не под
 import logging
 import re
 import time
-import uuid
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
-from metrics import median
-from streaming import StreamClient, StreamOptions, StreamResult
+from core.metrics import median
+from core.prefill import anti_cache_marker
+from core.sampling import SamplingProfile
+from core.streaming import StreamClient, StreamOptions, StreamResult
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +57,6 @@ class PrefixCachePoint:
         return self.cold_ttft / self.warm_ttft if self.warm_ttft > 0 else 0.0
 
     @property
-    def prefill_tps(self) -> float:
-        """Скорость обработки входного промпта, токенов в секунду"""
-        return self.prompt_tokens / self.cold_ttft if self.cold_ttft > 0 else 0.0
-
-    @property
     def cache_hit(self) -> bool:
         """Движок подтвердил попадание в кэш — счётчиком или полем cached_tokens"""
         return bool(self.cached_tokens) or bool(self.hits_delta and self.hits_delta > 0)
@@ -79,11 +79,6 @@ class PrefixCacheResult:
         return median([p.gain for p in self.points]) if self.points else 0.0
 
     @property
-    def prefill_tps(self) -> float:
-        """Медианная скорость prefill по точкам"""
-        return median([p.prefill_tps for p in self.points]) if self.points else 0.0
-
-    @property
     def detected(self) -> bool:
         """Кэш реально сработал хотя бы в одной точке"""
         return any(p.cache_hit for p in self.points)
@@ -100,8 +95,11 @@ class PrefixCacheResult:
 class PrefixCacheTester:
     """Гоняет пары «холодный/повторный запрос» по промптам растущей длины"""
 
-    def __init__(self, base_url: str, model: str, api_key: str = "local", timeout: float = 180.0):
-        self.client = StreamClient(base_url, model, api_key, timeout)
+    def __init__(self, base_url: str, model: str, api_key: str = "local",
+                 timeout: float = 180.0,
+                 sampling: Optional[SamplingProfile] = None):
+        self.client = StreamClient(base_url, model, api_key, timeout,
+                                   sampling=sampling)
         self.base_url = self.client.base_url
 
     def _prefix_hits(self) -> Optional[float]:
@@ -125,16 +123,18 @@ class PrefixCacheTester:
                 {"role": "system", "content": system},
                 {"role": "user", "content": "Скажи одно слово."},
             ],
-            StreamOptions(max_tokens=8, temperature=0.0),
+            StreamOptions(max_tokens=8),
             label=label,
         )
 
-    def run(self, repeats: tuple = DEFAULT_REPEATS,
+    def run(self, run_id: str, repeats: tuple = DEFAULT_REPEATS,
             progress: Optional[Callable[[str], None]] = None) -> PrefixCacheResult:
         """
         Прогоняет тест по всем точкам длины промпта
 
         Args:
+            run_id: идентификатор прогона; из него собирается анти-кэш-маркер,
+                и прогон с тем же идентификатором повторяется байт в байт
             repeats: сколько раз повторить FILLER в каждой точке
             progress: колбэк для сообщений о ходе теста
         """
@@ -154,10 +154,12 @@ class PrefixCacheTester:
             return PrefixCacheResult(points=[], supported=False, error=warmup.error,
                                      available=not warmup.network_error)
 
-        for count in repeats:
+        for index, count in enumerate(repeats, start=1):
             # Маркер в начале делает префикс уникальным для этого прогона: иначе
-            # «холодный» замер бьёт в кэш, оставшийся от прошлого запуска бенчмарка
-            system = f"Отвечай одним словом. Сессия {uuid.uuid4()}. " + FILLER * count
+            # «холодный» замер бьёт в кэш, оставшийся от прошлого запуска бенчмарка.
+            # Маркер детерминирован — по `run_id` прогон воспроизводится целиком
+            system = (anti_cache_marker(run_id, index, 0)
+                      + "Отвечай одним словом. " + FILLER * count)
 
             hits_before = self._prefix_hits()
             cold = self._ask(system, label=f"холодный {count}")
@@ -194,7 +196,7 @@ class PrefixCacheTester:
             report(
                 f"Кэш префикса, промпт {point.prompt_tokens} ток.: "
                 f"холодный TTFT {point.cold_ttft:.3f} с, повтор {point.warm_ttft:.3f} с "
-                f"(выигрыш {point.gain:.1f}x), prefill {point.prefill_tps:.0f} ток/сек, "
+                f"(выигрыш {point.gain:.1f}x), "
                 f"кэш {'—' if point.cached_tokens is None else point.cached_tokens} ток."
             )
 

@@ -1,9 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+# Точка входа осталась прежней, но код за ней теперь разложен по пакетам
+# (`app`, `core`, `runner`, `storage`) внутри `src`. Чтобы анализатор нашёл
+# их как пакеты верхнего уровня, `src` добавлен в pathex: у скрипта эта
+# директория оказывается в sys.path при запуске, а при сборке — нет.
 
 a = Analysis(
     ['src\\benchmark_gui.py'],
-    pathex=[],
+    pathex=['src'],
     binaries=[],
     datas=[],
     hiddenimports=['langchain_openai', 'langchain_ollama'],
