@@ -780,10 +780,13 @@ ok("на локальном адресе без движка командная 
 print()
 print("Скорость ОЗУ: замер при старте и подстановка в каждый прогон")
 
+import core.memory_bench as memory_bench_module  # noqa: E402
 from core.memory_bench import (  # noqa: E402
     DEFAULT_BUFFER_MB,
     TOTAL_BUDGET_MB,
     MemoryBandwidth,
+    _budget_mb,
+    _run_round,
     measure_memory_bandwidth,
 )
 from service.serve import parse_args  # noqa: E402
@@ -820,15 +823,59 @@ assert Environment().with_memory_bandwidth(None).hardware.memory.bandwidth is No
 ok("не состоявшийся замер оставляет поле пустым, а не роняет сбор окружения")
 
 # Буферов два на поток, и занять всю память машины замер права не имеет:
-# рядом стоит движок с весами модели
+# рядом стоит движок с весами модели. Бюджет задан явно: по умолчанию он
+# считается от свободной памяти, и проверка зависела бы от того, сколько её
+# в момент прогона
 budget = measure_memory_bandwidth(buffer_mb=DEFAULT_BUFFER_MB, repeats=1,
-                                  threads=64)
+                                  threads=64, budget_mb=TOTAL_BUDGET_MB)
 allowed = TOTAL_BUDGET_MB // (2 * DEFAULT_BUFFER_MB)
 assert budget.threads == allowed, (budget.threads, allowed)
 assert budget.threads * budget.buffer_mb * 2 <= TOTAL_BUDGET_MB
-ok(f"потоки урезаны под бюджет памяти: {budget.threads} по {budget.buffer_mb} МБ "
-   f"вместо 64 — это {budget.threads * budget.buffer_mb * 2} МБ из "
-   f"{TOTAL_BUDGET_MB} МБ")
+ok(f"потоки урезаны под явный бюджет памяти: {budget.threads} по "
+   f"{budget.buffer_mb} МБ вместо 64 — это "
+   f"{budget.threads * budget.buffer_mb * 2} МБ из {TOTAL_BUDGET_MB} МБ")
+
+# Бюджет по умолчанию — доля свободной памяти, но не меньше прежней
+# константы: на маленькой машине поведение остаётся тем же, на серверной
+# с восемью каналами восемь потоков полосу не выбирают
+assert _budget_mb() >= TOTAL_BUDGET_MB, _budget_mb()
+default = measure_memory_bandwidth(buffer_mb=DEFAULT_BUFFER_MB, repeats=1,
+                                   threads=64)
+assert default.threads >= allowed, (default.threads, allowed)
+ok(f"бюджет по умолчанию не ниже {TOTAL_BUDGET_MB} МБ: {_budget_mb()} МБ, "
+   f"{default.threads} поток(ов) вместо {allowed}")
+
+# Упавшая задача не вешает вызывающий поток: барьеры снимаются, наружу
+# уходит RuntimeError с причиной. Замер зовётся при старте сервиса, так что
+# вечное ожидание здесь было бы зависанием старта
+started = time.time()
+try:
+    _run_round([lambda: (_ for _ in ()).throw(ValueError("буфер уехал")),
+                lambda: None])
+    raise AssertionError("сорванный раунд обязан подняться исключением")
+except RuntimeError as e:
+    reason = str(e)
+    assert "буфер уехал" in reason, reason
+assert time.time() - started < 30, "раунд с падающей задачей завис"
+after = measure_memory_bandwidth(buffer_mb=16, repeats=1, threads=2)
+assert not after.error and after.copy_gbps, after
+ok(f"падение внутри раунда не вешает замер: {reason[:60]}…, "
+   f"следующий замер прошёл")
+
+# Сорванный раунд доезжает до вызывающего полем `error`, а не исключением:
+# сервис снимает замер при старте, и падать из-за него он не должен
+original_round = memory_bench_module._run_round
+memory_bench_module._run_round = \
+    lambda jobs: (_ for _ in ()).throw(RuntimeError("раунд сорван: нет памяти"))
+try:
+    broken = measure_memory_bandwidth(buffer_mb=16, repeats=1, threads=2)
+finally:
+    memory_bench_module._run_round = original_round
+assert broken.error and "раунд сорван" in broken.error, broken
+assert not broken.known and broken.copy_gbps is None, broken
+assert broken.read_gbps is None and broken.write_gbps is None, broken
+assert Environment().with_memory_bandwidth(broken).to_dict()  # сбор не падает
+ok(f"неудавшийся замер объяснён и оставил метрики пустыми: {broken.error}")
 
 
 print()

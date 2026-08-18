@@ -422,6 +422,40 @@ ok(f"выгрузка осталась прежней: {len(exported)} коло�
 
 
 print()
+print("Скорость копирования памяти в накопленной базе")
+
+# База версии 1 считала копирование по размеру буфера, а не по трафику
+# контроллера, — вдвое меньше правильного. Открытие такой базы новой версией
+# обязано подтянуть накопленные значения, иначе сравнение прогонов через
+# границу исправления покажет скачок на ровном месте
+OLD_DB = TEMP / "old-schema.db"
+with db.session(OLD_DB) as conn:
+    for number in (1, 2):
+        conn.execute("INSERT INTO runs (id, run_id, saved_at) VALUES (?, ?, ?)",
+                     (number, f"старый-{number}", "2026-08-01 10:00:00"))
+    conn.execute("INSERT INTO hardware (run_pk, mem_copy_gbps) VALUES (1, 20.9)")
+    conn.execute("INSERT INTO hardware (run_pk, mem_copy_gbps) VALUES (2, NULL)")
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+
+with db.session(OLD_DB) as conn:
+    rows = [row["mem_copy_gbps"] for row in conn.execute(
+        "SELECT mem_copy_gbps FROM hardware ORDER BY run_pk")]
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+assert rows == [41.8, None], rows
+assert version == db.SCHEMA_VERSION == 2, (version, db.SCHEMA_VERSION)
+ok(f"копирование из старой базы приведено к трафику контроллера: {rows[0]} ГБ/с, "
+   f"пустое осталось пустым, версия схемы {version}")
+
+# Второе открытие ничего не удваивает повторно: миграция привязана к версии
+with db.session(OLD_DB) as conn:
+    again = conn.execute("SELECT mem_copy_gbps FROM hardware "
+                         "WHERE run_pk = 1").fetchone()["mem_copy_gbps"]
+assert again == 41.8, again
+ok("повторное открытие базы значения не трогает")
+
+
+print()
 print(f"Все проверки пройдены: {checks}")
 
 shutil.rmtree(TEMP, ignore_errors=True)

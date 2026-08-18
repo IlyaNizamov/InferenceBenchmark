@@ -53,8 +53,11 @@ logger = logging.getLogger(__name__)
 DB_FILE = get_app_path() / "benchmark.db"
 
 # Версия схемы. Поднимается, когда меняется смысл уже существующих полей;
-# добавление колонки версию не двигает — оно проходит дописыванием
-SCHEMA_VERSION = 1
+# добавление колонки версию не двигает — оно проходит дописыванием.
+# Версия 2: `mem_copy_gbps` стал считаться по полному трафику контроллера
+# (2 × размер буфера), как считают AIDA и STREAM, — накопленные значения
+# домножаются на два при первом открытии базы новой версией
+SCHEMA_VERSION = 2
 
 
 # --- Схема -------------------------------------------------------------------
@@ -414,8 +417,31 @@ def _ensure_columns(conn: sqlite3.Connection, table: str,
     return added
 
 
+def _migrate_copy_bandwidth(conn: sqlite3.Connection):
+    """
+    Приводит накопленные `mem_copy_gbps` к новому знаменателю
+
+    До версии схемы 2 копирование памяти делилось на размер буфера, хотя
+    через контроллер проходит вдвое больше: `memcpy` и читает источник,
+    и пишет приёмник. Числа выходили ровно вдвое меньше правильных, и
+    прогоны по разные стороны исправления сравнивались бы как скачок
+    пропускной способности на ровном месте. Домножение — единственный
+    способ оставить историю сравнимой: другого множителя, кроме двойки,
+    здесь быть не может, ошибка была строго арифметической.
+    """
+    cursor = conn.execute("UPDATE hardware SET mem_copy_gbps = mem_copy_gbps * 2 "
+                          "WHERE mem_copy_gbps IS NOT NULL")
+    if cursor.rowcount:
+        logger.info("Скорость копирования памяти в %d прогоне(ах) приведена "
+                    "к полному трафику контроллера: значения удвоены",
+                    cursor.rowcount)
+
+
 def init(conn: sqlite3.Connection):
     """Создаёт схему и дотягивает её до текущего состава метрик"""
+    # Версия читается до всего остального: по ней решается, нужна ли правка
+    # уже накопленных значений
+    was = int(conn.execute("PRAGMA user_version").fetchone()[0])
     _create(conn, "runs", "id INTEGER PRIMARY KEY AUTOINCREMENT", RUNS_COLUMNS)
     _create(conn, "metrics",
             "run_pk INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE",
@@ -456,6 +482,8 @@ def init(conn: sqlite3.Connection):
     # созданную базу нечем, а индекс создаётся когда угодно
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ref_version "
                  "ON ref_inference_versions(inference_id, version)")
+    if was < 2:
+        _migrate_copy_bandwidth(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
 
