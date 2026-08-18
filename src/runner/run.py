@@ -148,6 +148,21 @@ def _determinism(outcomes: Dict[str, TestOutcome],
             notes.append("движок не принял seed на агентской траектории: "
                          "вердикты по ходам могут разойтись между прогонами")
 
+    # Клиент langchain откатывается на минимальное тело так же, как SSE-клиент:
+    # движок, ругнувшийся на необязательное поле, получает повтор без всех
+    # сразу — вместе с `seed`. Замеры скорости после такого отката несопоставимы
+    # с остальными, и молчать об этом нельзя
+    speeds = [outcomes.get(test_id)
+              for test_id in ('seq_no_so', 'seq_so', 'par_no_so', 'par_so')]
+    if any(outcome is not None
+           and outcome.details.get('determinism_guaranteed') is False
+           for outcome in speeds):
+        guaranteed = False
+        if not any("seed" in note for note in notes):
+            notes.append("движок не принял необязательные поля тела на замерах "
+                         "скорости: запросы ушли без seed, повторить их байт "
+                         "в байт нельзя")
+
     profile = sampling or engine_defaults()
     if not profile.explicit:
         notes.append("значения сэмплирования движок о себе не сообщает: применены "

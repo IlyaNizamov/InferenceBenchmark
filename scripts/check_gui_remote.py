@@ -50,12 +50,14 @@ from core.express import (  # noqa: E402
 )
 from core.registry import (  # noqa: E402
     METHODOLOGY_VERSION,
+    PORTAL_BASE,
     STATUS_FAILED,
     STATUS_OK,
     STATUS_SKIPPED,
     STATUS_UNRELIABLE,
     TESTS,
     TestOutcome,
+    all_metrics,
 )
 from runner.result import RunResult  # noqa: E402
 from storage import db, references  # noqa: E402
@@ -1273,10 +1275,39 @@ window.current_config = {
     'is_docker': False,
 }
 
+# Замеров скорости у этого прогона нет вовсе, а поля скорости портал
+# принимает обязательными: пустая метрика уехала бы туда нулём и стала
+# неотличима от честно замеренной. Обновить и удалить запись портал не умеет,
+# поэтому спросить он обязан до отправки — и при отказе не делать ничего
 portal_calls.clear()
 dialogs.clear()
+question_answer = QMessageBox.StandardButton.No
 window.send_results_to_api()
 
+kind, title, text = last_dialog()
+assert kind == "question" and title == "Часть скоростей не замерена", last_dialog()
+for metric in all_metrics():
+    if metric.portal_mode == PORTAL_BASE:
+        assert f"«{metric.title}»" in text, (metric.title, text)
+assert "нулём" in text and "навсегда" in text, text
+assert not portal_calls, f"при отказе на портал не уходит ничего: {portal_calls}"
+assert reference_row(references.KIND_MODEL, NEW_MODEL) < 0, \
+    "отказ от отправки не имеет права заводить запись на портале"
+assert "отменена" in window.status_bar.currentMessage(), window.status_bar.currentMessage()
+ok("прогон с непомеренными скоростями переспрашивает, перечисляет их "
+   "и при отказе не шлёт ничего")
+
+# Согласие — осознанное: на портале эти клетки станут нулями навсегда,
+# и в логе прогона обязан остаться след того, чем строка отличается
+portal_calls.clear()
+dialogs.clear()
+question_answer = QMessageBox.StandardButton.Yes
+window.send_results_to_api()
+
+assert dialogs[0][0] == "question" and dialogs[0][1] == "Часть скоростей не замерена", \
+    dialogs[0]
+assert "нулями" in window.log_text.toPlainText(), \
+    "согласие обязано остаться в логе: строку на портале уже не исправить"
 assert last_dialog()[0] == "information" and "отправлены на портал" in last_dialog()[2], \
     last_dialog()
 endpoints = [endpoint for endpoint, _ in portal_calls]
@@ -1301,6 +1332,98 @@ assert isinstance(stored_portal_id, int) and stored_portal_id == created_id, \
 sent_row = next(item for item in window.history_rows if item['id'] == third_pk)
 assert sent_row['portal_state'] == f"№{created_id}", sent_row['portal_state']
 ok(f"в базу ушёл номер, а не ответ портала целиком: {sent_row['portal_state']}")
+
+
+print()
+print("Скорости, которых не мерили, и неполные замеры")
+
+
+def speed_run(seq_so_status: str, reason: str = "") -> RunResult:
+    """Прогон со всеми замерами скорости; у «последовательного с SO» — свой статус"""
+    return RunResult(
+        run_id="20260818-120000",
+        started_at="2026-08-18T12:00:00",
+        finished_at="2026-08-18T12:10:00",
+        measure_mode=MODE_LOCAL,
+        target={"model": "Qwen3-Coder-30B", "inference": "llama.cpp"},
+        tests={
+            'seq_no_so': TestOutcome(status=STATUS_OK, metrics={'seq_no_so': 48.0}),
+            'seq_so': TestOutcome(status=seq_so_status, metrics={'seq_so': 41.0},
+                                  reason=reason),
+            'par_no_so': TestOutcome(status=STATUS_OK, metrics={'par_no_so': 22.0}),
+            'par_so': TestOutcome(status=STATUS_OK, metrics={'par_so': 19.0}),
+            'throughput': TestOutcome(status=STATUS_OK, metrics={
+                'throughput_no_so': 180.0, 'throughput_so': 150.0,
+            }),
+        },
+    )
+
+
+def speed_config() -> dict:
+    """Шапка прогона без номера портала: этот прогон ещё не отправляли"""
+    return {
+        'inference': "llama.cpp", 'inference_ref_id': None,
+        'model': NEW_MODEL, 'model_ref_id': None,
+        'base_url': "http://10.10.1.32:8000/v1", 'launch': "llama-server -m qwen.gguf",
+        'gpu_count': 2, 'gpu_models': ["NVIDIA RTX 6000 Ada Generation"] * 2,
+        'description': "полный набор скоростей", 'parallel': 4,
+        'inference_version': "b6100", 'inference_version_ref_id': None,
+        'is_docker': False,
+    }
+
+
+# Прогон, где померено всё: спрашивать не о чем, и вопрос здесь был бы
+# лишним окном на каждой отправке. Ответ заранее выставлен «нет» — если
+# окно всё-таки появится, отправка не состоится и проверка это увидит
+full = speed_run(STATUS_OK)
+window.current_run = full
+window.current_run_pk = None
+window.current_results = full.flat_metrics()
+window.current_config = speed_config()
+
+portal_calls.clear()
+dialogs.clear()
+question_answer = QMessageBox.StandardButton.No
+window.send_results_to_api()
+
+assert not [item for item in dialogs if item[0] == "question"], dialogs
+sent_payload = portal_calls[-1][1]
+assert sent_payload['sequential_no_so'] == 48.0, sent_payload
+assert sent_payload['throughput_with_so'] == 150.0, sent_payload
+ok("полный набор скоростей уезжает без лишних вопросов")
+
+# Замер неполон: число настоящее, посчитанное по дошедшим запросам, и
+# запрещать его отправку незачем. Но пометки «неполон» портал не хранит,
+# поэтому сказать об этом надо в момент отправки
+partial = speed_run(STATUS_UNRELIABLE,
+                    reason="3 из 10 запросов не дошли до движка: "
+                           "средняя посчитана по остальным")
+window.current_run = partial
+window.current_results = partial.flat_metrics()
+window.current_config = speed_config()
+
+portal_calls.clear()
+dialogs.clear()
+question_answer = QMessageBox.StandardButton.No
+window.send_results_to_api()
+
+kind, title, text = last_dialog()
+assert kind == "question" and title == "Замер неполон", last_dialog()
+assert "3 из 10" in text, text
+assert "Уедут нулём" not in text, "нулём здесь ничего не уезжает: числа на месте"
+assert not portal_calls, portal_calls
+ok("неполный замер объяснён отдельно от нулей, и отказ отправку остановил")
+
+portal_calls.clear()
+dialogs.clear()
+question_answer = QMessageBox.StandardButton.Yes
+window.send_results_to_api()
+
+sent_payload = portal_calls[-1][1]
+assert sent_payload['sequential_with_so'] == 41.0, sent_payload
+assert all(sent_payload[metric.portal_field] for metric in all_metrics()
+           if metric.portal_mode == PORTAL_BASE), sent_payload
+ok("после согласия уехало посчитанное число, а не ноль")
 
 
 print()

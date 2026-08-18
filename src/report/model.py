@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from core.agent_trajectory import CACHED_TOKENS_HINT
+from core.trajectory_data import STEP_COUNT
 from core.registry import (
     METHODOLOGY_VERSION,
     METRICS_BY_KEY,
@@ -996,13 +997,14 @@ def _quality_section(data: Dict, values: Dict[str, object], theme: Theme) -> Sec
 
 def _trajectory_section(data: Dict, values: Dict[str, object],
                         theme: Theme) -> Section:
-    """Агентская сессия: двенадцать ходов с растущей историей"""
+    """Агентская сессия: ходы с растущей историей"""
     section = Section(
         title="Агентская траектория", anchor="agent",
         lead=_section_lead(
-            data, "Двенадцать ходов заранее записанной сессии: история растёт, "
-                  "инструменты те же, и видно, где сборка начинает "
-                  "разваливаться.", ("agent_trajectory",)))
+            data, f"{STEP_COUNT} ходов заранее записанной сессии: история "
+                  "растёт до десятков тысяч токенов, инструменты те же, "
+                  "и видно, где сборка начинает разваливаться.",
+            ("agent_trajectory",)))
 
     steps = [s for s in (_details(data, "agent_trajectory").get("steps") or [])
              if isinstance(s, dict)]

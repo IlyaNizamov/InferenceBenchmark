@@ -31,7 +31,9 @@ sys.stderr.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from core.agent_trajectory import REQUIRED_CONTEXT_TOKENS  # noqa: E402
 from core.context import RunConfig, RunContext  # noqa: E402
+from core.engine_info import EngineInfo  # noqa: E402
 from core.registry import (  # noqa: E402
     STATUS_OK,
     STATUS_SKIPPED,
@@ -52,18 +54,25 @@ def ok(message: str):
     print(f"  OK  {message}")
 
 
-def context(parallel: int = 10, **tests) -> RunContext:
+def context(parallel: int = 10, context_limit=None, **tests) -> RunContext:
     """
     Контекст прогона с заданной параллельностью и набором галочек
 
     Клиенты к движку создаются лениво, поэтому обращения к сети тут нет
     и быть не должно: тест, дошедший до запуска, уронил бы скрипт.
+
+    Потолок контекста подставляется готовым по той же причине: решение
+    о пропуске спрашивает его у движка, а справочный запрос здесь послать
+    некому. None — движок о потолке промолчал.
     """
     config = RunConfig(
         inference="vLLM", model="Qwen3-32B", base_url="http://127.0.0.1:9/v1",
         parallel=parallel, tests=dict(tests),
     )
-    return RunContext(config)
+    run_context = RunContext(config)
+    run_context._engine_info = EngineInfo(context_limit=context_limit,
+                                          source="подставлено проверкой")
+    return run_context
 
 
 def outcome(test_id: str, ctx: RunContext, done=None) -> TestOutcome:
@@ -76,8 +85,10 @@ PARALLEL_TESTS = ("par_no_so", "par_so")
 
 print("Параллельность 1: параллельные тесты не повторяют последовательный")
 
-alone = context(parallel=1, seq_no_so=True, par_no_so=True, par_so=True,
-                throughput=True)
+# Потолок контекста заведомо мал: в этом контексте обязаны сработать все
+# причины пропуска сразу, и параллельные, и траекторная
+alone = context(parallel=1, context_limit=8192, seq_no_so=True, par_no_so=True,
+                par_so=True, throughput=True, agent_trajectory=True)
 
 for test_id in PARALLEL_TESTS:
     result = outcome(test_id, alone)
@@ -104,7 +115,8 @@ ok("последовательный тест при этом гоняется �
 print()
 print("Параллельность больше единицы: всё как раньше")
 
-crowd = context(parallel=10, par_no_so=True, par_so=True, throughput=True)
+crowd = context(parallel=10, context_limit=131072, par_no_so=True, par_so=True,
+                throughput=True, agent_trajectory=True)
 
 for test_id in PARALLEL_TESTS:
     assert TESTS_BY_ID[test_id].skip_reason(crowd) == "", test_id
@@ -161,13 +173,39 @@ ok("без блока латентности префилл пропущен")
 
 
 print()
+print("Агентская траектория и потолок контекста")
+
+# Последний ход траектории — почти тридцать тысяч токенов входа. На сборке
+# с 8k или 16k вторая половина ходов вернула бы 400 на каждом запросе,
+# а тест объявил бы это находкой про шаблон чата: диагноз ложный, и лечить
+# по нему стали бы не то. Пропуск с причиной честнее нулевой точности
+cramped = outcome("agent_trajectory", alone)
+assert cramped.status == STATUS_SKIPPED, cramped
+assert "контекст" in cramped.reason.lower(), cramped.reason
+assert str(REQUIRED_CONTEXT_TOKENS) in cramped.reason, cramped.reason
+assert not cramped.metrics, cramped.metrics
+ok("на сборке с 8k контекста траектория пропущена с причиной: " + cramped.reason)
+
+assert TESTS_BY_ID["agent_trajectory"].skip_reason(crowd) == "",     "на сборке со 131072 токенами контекста траектории ничего не мешает"
+assert TESTS_BY_ID["agent_trajectory"].skip_reason(
+    context(context_limit=REQUIRED_CONTEXT_TOKENS, agent_trajectory=True)) == "",     "граница проведена по объявленному потолку: ровно столько уже годится"
+ok(f"при потолке от {REQUIRED_CONTEXT_TOKENS} токенов траектория гонится")
+
+# Потолок, который прочитать не удалось, поводом для пропуска не считается:
+# гадать за движок нельзя, а отказ по длине тест разберёт сам
+assert TESTS_BY_ID["agent_trajectory"].skip_reason(
+    context(context_limit=None, agent_trajectory=True)) == "",     "молчание движка о потолке — не причина не мерить"
+ok("движок, не сказавший о потолке контекста, траекторию не отменяет")
+
+
+print()
 print("Согласованность с реестром")
 
 # Причина пропуска — необязательное поле, и тесты без неё обязаны решаться
 # по-старому: галочка есть — гоним
 declared = [spec.id for spec in TESTS if spec.skip_reason is not None]
-assert declared == ["par_no_so", "par_so", "throughput"], declared
-ok("причину пропуска объявляют ровно три теста: " + ", ".join(declared))
+assert declared == ["par_no_so", "par_so", "throughput", "agent_trajectory"], declared
+ok("причину пропуска объявляют ровно четыре теста: " + ", ".join(declared))
 
 for spec in TESTS:
     if spec.skip_reason is None:

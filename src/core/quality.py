@@ -36,7 +36,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.haystack import normalize
 from core.prefill import anti_cache_marker
-from core.prompts import TEST_CASES
+from core.prompts import TEST_CASES, json_schema_format
 from core.quality_cases import (
     CHECK_CONTAINS,
     CHECK_EXACT,
@@ -380,7 +380,7 @@ class BlockOutcome:
 
         None у пропущенного блока: ноль означал бы «всё провалено», а это
         разные вещи — движок без Structured Output не сломан, он просто
-        другой (`docs/04-build-quality.md`).
+        другой (`docs/archive/04-build-quality.md`).
         """
         if self.status == STATUS_SKIPPED or not self.conclusive:
             return None
@@ -470,18 +470,13 @@ class QualityTester:
         """
         Тело `response_format` для Pydantic-схемы
 
-        Схема строится из той же модели, что и в замерах скорости: грамматика
-        движка обязана принять ровно то, что принимает langchain, иначе тест
-        мерил бы расхождение между двумя описаниями одной схемы.
+        Тело собирается общей функцией `core.prompts.json_schema_format`,
+        и это принципиально: тем же телом принуждают формат замеры скорости.
+        Пока сборщика было два, они разъехались — тесты скорости просили
+        свободный JSON, а этот блок грамматику по схеме, и «с SO» означало
+        в отчёте две разные вещи.
         """
-        return {
-            "type": "json_schema",
-            "json_schema": {
-                "name": schema.__name__,
-                "schema": schema.model_json_schema(),
-                "strict": True,
-            },
-        }
+        return json_schema_format(schema)
 
     def _run_so(self, run_id: str, report: Callable[[str], None]) -> BlockOutcome:
         """Схемы, system не в начале списка и вызов инструмента"""

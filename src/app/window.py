@@ -38,8 +38,12 @@ from runner.result import RunResult
 from storage import db, references
 from storage.portal import (
     EXTENDED_METRIC_FIELDS,
+    METRIC_MISSING,
+    METRIC_UNRELIABLE,
     ApiDataManager,
     PortalError,
+    base_metrics_payload,
+    base_metrics_review,
     extended_metrics_payload,
     portal_id_for,
     pull_references,
@@ -1758,6 +1762,81 @@ class MainWindow(QMainWindow):
             self.load_references_data()
         return portal_id
 
+    def _confirm_base_metrics(self) -> bool:
+        """
+        Спрашивает про скорости, которых прогон не мерил
+
+        Поля скоростей портал принимает обязательными и `null` не хранит,
+        поэтому пропущенный или провалившийся замер уезжает туда нулём —
+        и становится неотличим от честно замеренного нуля. Исправить это
+        потом нечем: ни обновлять, ни удалять записи портал не умеет,
+        опубликованное остаётся навсегда. Значит выбор делается здесь,
+        руками и с перечислением того, что именно уедет нулём.
+
+        Недостоверный замер (`unreliable`) отправку не запрещает: число там
+        настоящее, посчитанное по дошедшим запросам, а не выдуманное нами.
+        Но сказать о нём надо в том же окне — пометки «замер неполон» портал
+        не хранит тоже, и на его таблице такая строка будет выглядеть
+        полноценной.
+
+        Returns:
+            True — отправлять можно; False — человек отказался
+        """
+        notes = base_metrics_review(self.current_results or {}, self.current_run)
+        if not notes:
+            return True
+
+        zeros = [note for note in notes if note.kind == METRIC_MISSING]
+        partial = [note for note in notes if note.kind == METRIC_UNRELIABLE]
+
+        lines = []
+        if zeros:
+            lines.append(
+                "Портал не хранит пустых клеток: метрика без числа уедет туда "
+                "нулём, и отличить его от замеренного будет нельзя."
+            )
+            lines.append("")
+            lines.append("Уедут нулём:")
+            lines += [f"    • «{note.title}» — {note.reason}" for note in zeros]
+
+        if partial:
+            if lines:
+                lines.append("")
+            lines.append("Число есть, но замер неполон, а пометки об этом "
+                         "портал не хранит:")
+            lines += [f"    • «{note.title}» — {note.reason}" for note in partial]
+
+        lines.append("")
+        lines.append("Обновить или удалить запись портал не умеет: "
+                     "отправленное останется на нём навсегда.")
+        lines.append("")
+        lines.append("Отправить всё равно?")
+
+        title = "Часть скоростей не замерена" if zeros else "Замер неполон"
+        reply = QMessageBox.question(self, title, "\n".join(lines))
+        if reply != QMessageBox.StandardButton.Yes:
+            self.status_bar.showMessage(
+                "Отправка отменена: " + ("часть скоростей не замерена"
+                                         if zeros else "замер неполон")
+            )
+            return False
+
+        # Согласие тоже должно остаться в логе прогона: по нему потом видно,
+        # чем строка на портале отличается от того, что было замерено
+        if zeros:
+            self.update_log(
+                "Внимание: на портал уходят нулями метрики, которых прогон "
+                "не мерил — " + ", ".join(f"«{note.title}»" for note in zeros)
+                + ". Исправить запись на портале нельзя."
+            )
+        if partial:
+            self.update_log(
+                "Внимание: на портал уходят числа неполных замеров — "
+                + ", ".join(f"«{note.title}»" for note in partial)
+                + ". Пометки о недостоверности портал не хранит."
+            )
+        return True
+
     def send_results_to_api(self):
         """Отправляет результаты в API"""
         if not self.current_results or not self.current_config:
@@ -1781,6 +1860,12 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 self.status_bar.showMessage("Отправка отменена: прогон уже на портале")
                 return
+
+        # Скорости, которых прогон не мерил, портал получит нулями: пустых
+        # значений он не принимает. Спрашиваем до отправки — потом исправлять
+        # будет нечем
+        if not self._confirm_base_metrics():
+            return
 
         try:
             self.status_bar.showMessage("Отправка результатов в API...")
@@ -1847,13 +1932,11 @@ class MainWindow(QMainWindow):
                 "parallel_count": self.current_config['parallel'],
                 "gpu_configs": gpu_configs,
                 "is_docker": self.current_config.get('is_docker', False),
-                "sequential_no_so": round(self.current_results['seq_no_so'] or 0, 2),
-                "sequential_with_so": round(self.current_results['seq_so'] or 0, 2),
-                "parallel_no_so": round(self.current_results['par_no_so'] or 0, 2),
-                "parallel_with_so": round(self.current_results['par_so'] or 0, 2),
-                "throughput_no_so": round(self.current_results['throughput_no_so'] or 0, 2),
-                "throughput_with_so": round(self.current_results['throughput_so'] or 0, 2),
             }
+            # Базовые метрики собираются из реестра, а не перечисляются здесь
+            # руками: перечисление жило вторым списком тех же полей, и ноль
+            # вместо непомеренного замера правился бы в двух местах
+            payload.update(base_metrics_payload(self.current_results))
             payload.update(extended_metrics_payload(self.current_results))
 
             logger.debug("Отправка результатов: %s", payload)

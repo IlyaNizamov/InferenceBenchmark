@@ -32,11 +32,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from core.agent_trajectory import (  # noqa: E402
     MIN_HISTORY_TOKENS,
+    REQUIRED_CONTEXT_TOKENS,
     AgentTrajectoryTester,
     StepOutcome,
     cache_reuse,
     check_argument,
     check_arguments,
+    context_overflow,
     marker,
     messages_for,
     step_details,
@@ -49,11 +51,13 @@ from core.trajectory_data import (  # noqa: E402
     ARG_EXACT,
     ARG_PRESENT,
     ARG_REGEX,
+    DECOY_NAMES,
     STEP_COUNT,
     STEPS,
     TOOLS,
     TOOLS_BY_NAME,
     TURNS,
+    WORKING_TOOLS,
     ArgCheck,
     required_arguments,
 )
@@ -87,7 +91,8 @@ def answer(text: str) -> StreamResult:
 
 print("Набор инструментов и шагов")
 
-assert len(TOOLS) == 16, f"схем инструментов {len(TOOLS)}, а объявлено 16"
+assert len(TOOLS) == len(WORKING_TOOLS) + len(DECOY_NAMES), \
+    "набор обязан складываться из рабочих схем и приманок, без третьей группы"
 names = [tool["function"]["name"] for tool in TOOLS]
 assert len(set(names)) == len(names), "имена инструментов повторяются"
 assert len(TOOLS_BY_NAME) == len(TOOLS)
@@ -102,16 +107,50 @@ for tool in TOOLS:
 ok(f"{len(TOOLS)} схем инструментов, у каждой описание и согласованный список "
    "обязательных полей")
 
-assert STEP_COUNT == 12, f"шагов {STEP_COUNT}, а в плане 12"
+assert STEP_COUNT == 26, f"шагов {STEP_COUNT}, а в плане 26"
 assert len(STEPS) == len(TURNS)
 used = {step.expected_tool for step in STEPS if step.expected_tool}
+# Ход, ожидающий незаявленный инструмент, недостижим: модель этой схемы
+# не видит вовсе, и шаг обязан провалиться у любой сборки
 assert used <= set(names), f"шаг ждёт инструмент, которого нет в наборе: {used - set(names)}"
-assert len(names) - len(used) >= 4, \
-    "лишних схем почти нет: инструмент надо выбирать из набора, а не подтверждать"
+assert used == {tool["function"]["name"] for tool in WORKING_TOOLS}, \
+    "рабочие схемы обязаны ровно совпасть с тем, что ожидают ходы"
+ok(f"каждый из {STEP_COUNT} шагов ожидает схему из набора, и все "
+   f"{len(WORKING_TOOLS)} рабочих схем где-то ожидаются")
+
+# Приманки — не балласт, а способ отличить поломку от сбившегося порядка.
+# Если каждая объявленная схема где-то законно ожидается, «не тот инструмент»
+# почти всегда оказывается верным на другом ходе; схема, которую не ждут
+# нигде, ловит подмену заведомо. Их должно быть достаточно, чтобы неверный
+# выбор был вероятен, и ни одна не имеет права оказаться востребованной
+assert len(DECOY_NAMES) >= 5, \
+    f"приманок {len(DECOY_NAMES)}, а нужно не меньше пяти"
+assert set(DECOY_NAMES) <= set(names), "приманка обязана уехать в набор схем"
+assert set(DECOY_NAMES) & used == set(), \
+    f"приманку ожидает ход траектории: {sorted(set(DECOY_NAMES) & used)}"
+recorded = {turn.assistant_tool for turn in TURNS if turn.assistant_tool}
+assert set(DECOY_NAMES) & recorded == set(), \
+    f"приманка вызвана записанным ходом: {sorted(set(DECOY_NAMES) & recorded)}"
+ok(f"{len(DECOY_NAMES)} схем-приманок, ни одну не ждёт и не вызывает ни один ход: "
+   + ", ".join(DECOY_NAMES))
+
 assert sum(1 for step in STEPS if step.expected_tool is None) == 1, \
     "ровно один ход обязан быть текстовым: сессия заканчивается ответом человеку"
-ok(f"{STEP_COUNT} шагов, задействовано {len(used)} инструментов из {len(names)}, "
-   "один ход текстовый")
+assert STEPS[-1].expected_tool is None, \
+    "текстовый ход обязан быть последним: в историю он уже не дописывается"
+ok("последний ход текстовый, и он единственный такой")
+
+# Инструмент, вызванный один раз за двадцать шесть ходов, проверен слабее,
+# чем кажется, а занявший половину сессии превращает тест в замер одного
+# вызова. Считаем ходы по инструментам и держим разброс в рамках
+usage: dict = {}
+for turn in TURNS:
+    if turn.assistant_tool:
+        usage[turn.assistant_tool] = usage.get(turn.assistant_tool, 0) + 1
+assert sum(usage.values()) == STEP_COUNT - 1, usage
+assert max(usage.values()) <= 4, f"один инструмент занял слишком много ходов: {usage}"
+ok(f"ходы разложены по инструментам, чаще прочих вызывается "
+   f"«{max(usage, key=usage.get)}» — {max(usage.values())} раза")
 
 assert all(step.max_tokens > 0 for step in STEPS), \
     "потолок ответа задан всегда (docs/00-determinism.md)"
@@ -160,14 +199,89 @@ for step in STEPS[1:]:
             assert message["tool_call_id"], "результат обязан ссылаться на вызов"
 ok("записанные ходы ассистента валидны по схемам, у каждого есть результат")
 
+# Эталон шага обязан засчитывать образцовый вызов из этого же хода. Разъедься
+# они — и тест начал бы штрафовать модель за верное воспроизведение записанной
+# сессии, а выглядело бы это как поломка сборки
+for step, turn in zip(STEPS, TURNS):
+    if step.expected_tool is None:
+        assert turn.assistant_tool is None, \
+            f"шаг {step.index} текстовый, а ход записан с вызовом инструмента"
+        continue
+    assert turn.assistant_tool == step.expected_tool, \
+        f"шаг {step.index} ждёт «{step.expected_tool}», записан «{turn.assistant_tool}»"
+    passed, reason = check_arguments(
+        step, json.dumps(turn.assistant_args or {}, ensure_ascii=False))
+    assert passed, (f"шаг {step.index}: записанный вызов не проходит собственные "
+                    f"проверки этого хода — {reason}")
+checked = sum(len(step.arg_checks) for step in STEPS)
+ok(f"записанный вызов каждого хода проходит его же arg_checks: "
+   f"{checked} проверок аргументов на {STEP_COUNT} ходов")
+
 # Целевая длина в токенах проверяется на живом движке, здесь — оценка по
-# символам: на кириллице токен в среднем меньше трёх символов, и история
-# короче трёх целевых длин в символах заведомо не дотянет до порога
-assert lengths[-1] > MIN_HISTORY_TOKENS * 2, \
-    f"история последнего шага {lengths[-1]} символов — до {MIN_HISTORY_TOKENS} " \
-    "токенов она не дотянет"
-ok(f"история последнего шага {lengths[-1]} символов — на {MIN_HISTORY_TOKENS} "
-   "токенов этого хватает с запасом")
+# символам. Ниже — самое пессимистичное отношение, какое встречалось на этой
+# смеси русского текста, кода и журналов: замер на llama.cpp с Qwen давал
+# около 2.9 символа на токен, берём с запасом. Считать сюда блок описаний
+# инструментов нельзя: он в историю шага не входит, а к длине входа движок
+# прибавит его сам — это ещё около двух тысяч токенов сверху
+CHARS_PER_TOKEN = 3.2
+# Порог длины истории обязан быть достижим и на скупом токенизаторе: сессия,
+# набравшая положенную длину, не должна помечаться короткой из-за модели.
+# Четыре символа на токен — граница, ниже которой не опускается ни один
+# разумный токенизатор на этой смеси русского текста, кода и журналов
+PESSIMISTIC_CHARS_PER_TOKEN = 4.0
+# Оценка сверху для потолка контекста: чем больше токенов насчитает
+# токенизатор, тем больше контекста нужно сборке
+GENEROUS_CHARS_PER_TOKEN = 2.9
+# Сколько токенов движок прибавит к истории за блок описаний инструментов.
+# Замерено живьём на llama.cpp: шестнадцать схем давали 1738 токенов,
+# девятнадцать рабочих — примерно две тысячи. Приманки блок удлиняют ещё
+# на сотни токенов, и сюда они намеренно не входят: порог MIN_HISTORY_TOKENS
+# обязан набираться самой перепиской. Засчитай мы приманки — и проверка длины
+# начала бы проходить за счёт схем, а не за счёт выросшей истории
+TOOLS_TOKENS = 2000
+# Порог сравнивается с `prompt_tokens`, а в них движок считает и блок схем,
+# поэтому он входит и в оценку
+history_estimate = TOOLS_TOKENS + int(lengths[-1] / CHARS_PER_TOKEN)
+worst = TOOLS_TOKENS + int(lengths[-1] / PESSIMISTIC_CHARS_PER_TOKEN)
+assert worst >= MIN_HISTORY_TOKENS, \
+    f"история последнего шага {lengths[-1]} символов — это {worst} токенов " \
+    f"входа на скупом токенизаторе, а порог {MIN_HISTORY_TOKENS}: исправная " \
+    f"траектория до него не дотянет"
+ok(f"история последнего шага {lengths[-1]} символов — это от {worst} "
+   f"до {history_estimate} токенов входа при пороге {MIN_HISTORY_TOKENS}")
+
+# Потолок контекста, ниже которого тест пропускается, обязан вмещать
+# самый длинный шаг целиком — вместе с блоком схем и ответом. Иначе
+# пропуск не спасёт: сессия упрётся в контекст на сборке, которую
+# тест счёл пригодной
+TOOLS_CHARS = len(json.dumps(list(TOOLS), ensure_ascii=False))
+longest = int((lengths[-1] + TOOLS_CHARS) / GENEROUS_CHARS_PER_TOKEN) \
+    + max(step.max_tokens for step in STEPS)
+assert REQUIRED_CONTEXT_TOKENS >= longest, \
+    f"самому длинному ходу нужно {longest} токенов контекста, " \
+    f"а порог пропуска {REQUIRED_CONTEXT_TOKENS}"
+ok(f"самый длинный ход укладывается в {REQUIRED_CONTEXT_TOKENS} токенов "
+   f"контекста: ему нужно около {longest} вместе со схемами и ответом")
+
+# Рост обязан быть распределён по сессии, а не свален в один длинный результат:
+# на одном раздутом ходе кэш префикса ведёт себя не так, как на длинной
+# переписке, ради которой тест и написан
+steps_growth = [after - before for before, after in zip(lengths, lengths[1:])]
+assert min(steps_growth) > 400, \
+    f"ход, почти не удлинивший историю, есть в траектории: {steps_growth}"
+assert max(steps_growth) < lengths[-1] / 6, \
+    f"один ход даёт слишком большую долю истории: {max(steps_growth)} символов"
+ok(f"каждый ход удлиняет историю на {min(steps_growth)}—{max(steps_growth)} "
+   "символов, ни один не даёт больше шестой части")
+
+# Вторая половина сессии — та, ради которой траекторию удлиняли. Если она
+# перестанет нести основную часть роста, порог MIN_HISTORY_TOKENS будет
+# держаться на первых ходах, а длинной сессии в тесте не станет
+half = lengths[STEP_COUNT // 2 - 1]
+assert lengths[-1] - half > half, \
+    f"вторая половина сессии добавляет меньше первой: {half} и {lengths[-1]}"
+ok(f"первая половина сессии даёт {half} символов, вторая добавляет "
+   f"{lengths[-1] - half}")
 
 
 print("Детерминизм данных траектории")
@@ -341,7 +455,8 @@ class FakeClient:
 
     def __init__(self, no_tools=False, no_cache=False, wrong_at=(),
                  bad_args_at=(), seed_accepted=True, dead_at=None,
-                 template_broken=False, cache_share=0.9, ttft_growth_x=3.0):
+                 template_broken=False, overflow_at=None,
+                 cache_share=0.9, ttft_growth_x=3.0):
         self.no_tools = no_tools
         self.no_cache = no_cache
         self.wrong_at = set(wrong_at)
@@ -349,6 +464,7 @@ class FakeClient:
         self.seed_accepted = seed_accepted
         self.dead_at = dead_at
         self.template_broken = template_broken
+        self.overflow_at = overflow_at
         self.cache_share = cache_share
         self.ttft_growth_x = ttft_growth_x
         self.calls = []
@@ -374,9 +490,19 @@ class FakeClient:
             return StreamResult(
                 total=0.2,
                 error="HTTPError: 500 Server Error: tool role is not supported")
+        if self.overflow_at is not None and index >= self.overflow_at:
+            # Так отвечает сборка, которой не хватает контекста: запрос длиннее
+            # потолка. Формулировка взята у vLLM — движки говорят об этом прямо
+            return StreamResult(
+                total=0.2,
+                error="BadRequestError: 400 - This model's maximum context "
+                      "length is 8192 tokens, however you requested 15000 tokens")
 
-        # Вход растёт вместе с историей; кэш держит всё, кроме последнего хода
-        prompt_tokens = 800 * index
+        # Вход считается по той же истории, которую заглушке и прислали, плюс
+        # блок описаний инструментов: числами 800 * index проверять порог
+        # длины истории было бы нечестно — они не связаны с данными траектории
+        prompt_tokens = TOOLS_TOKENS + int(
+            len(json.dumps(messages, ensure_ascii=False)) / CHARS_PER_TOKEN)
         cached = None if self.no_cache else (
             0 if index == 1 else int(prompt_tokens * self.cache_share))
         ttft = 0.3 * (1 + (self.ttft_growth_x - 1) * (index - 1) / (STEP_COUNT - 1))
@@ -392,7 +518,10 @@ class FakeClient:
             # Модель без вызова инструментов пересказывает действие словами
             return StreamResult(text="Я бы посмотрел журнал сервиса.", **base)
 
-        name = "send_message" if index in self.wrong_at else step.expected_tool
+        # Неверный вызов изображается приманкой: инструмент, которого не ждёт
+        # ни один ход, — это и есть заведомая ошибка выбора. Возьми мы тут
+        # рабочую схему, на «её» ходе промах случайно оказался бы попаданием
+        name = DECOY_NAMES[0] if index in self.wrong_at else step.expected_tool
         arguments = ("{}" if index in self.bad_args_at
                      else json.dumps(RECORDED_ARGS[index], ensure_ascii=False))
         return StreamResult(tool_calls=[{"id": f"c{index}", "name": name,
@@ -412,11 +541,11 @@ RECORDED_ARGS = {
 }
 
 
-def run_fake(**flags):
-    """Полный проход траектории на заглушке с заданными поломками"""
+def run_fake(steps=STEPS, **flags):
+    """Проход траектории на заглушке с заданными поломками"""
     client = FakeClient(**flags)
     tester = AgentTrajectoryTester("", "", client=client)
-    return tester.run("прогон-1"), client
+    return tester.run("прогон-1", steps=steps), client
 
 
 healthy, client = run_fake()
@@ -430,9 +559,20 @@ ok(f"исправная заглушка проходит все {STEP_COUNT} х
 assert healthy.cache_reuse is not None and healthy.cache_reuse > 80.0, healthy.cache_reuse
 assert 2.5 < healthy.ttft_growth < 3.5, healthy.ttft_growth
 assert healthy.turn_median is not None
-assert healthy.history_tokens == 800 * STEP_COUNT
+assert healthy.history_tokens >= MIN_HISTORY_TOKENS, healthy.history_tokens
+assert healthy.history_long_enough, \
+    "траектория обязана дотянуть до целевой длины истории на самой заглушке"
 ok(f"метрики прогона: кэш {healthy.cache_reuse:.0f}%, рост TTFT "
-   f"{healthy.ttft_growth:.2f}x, история {healthy.history_tokens} ток.")
+   f"{healthy.ttft_growth:.2f}x, история {healthy.history_tokens} ток. "
+   f"при пороге {MIN_HISTORY_TOKENS}")
+
+# И обратное: укороченная сессия обязана честно сказать, что длины не набрала.
+# Порог, который никогда не срабатывает, ничего не сторожит
+short, _ = run_fake(steps=STEPS[:8])
+assert not short.history_long_enough, short.history_tokens
+assert short.history_tokens < MIN_HISTORY_TOKENS
+ok(f"первые восемь ходов дают только {short.history_tokens} токенов — "
+   "порог длины истории срабатывает")
 
 again, _ = run_fake()
 assert again.tool_accuracy == healthy.tool_accuracy
@@ -451,8 +591,8 @@ broken, _ = run_fake(wrong_at=(3, 7, 11))
 expected = 100.0 * (STEP_COUNT - 3) / STEP_COUNT
 assert abs(broken.tool_accuracy - expected) < 1e-9, broken.tool_accuracy
 assert {step.index for step in broken.failures} == {3, 7, 11}
-assert all("send_message" in step.reason for step in broken.failures)
-ok(f"три чужих вызова из {STEP_COUNT} роняют точность до "
+assert all(DECOY_NAMES[0] in step.reason for step in broken.failures)
+ok(f"три вызова приманки «{DECOY_NAMES[0]}» из {STEP_COUNT} роняют точность до "
    f"{broken.tool_accuracy:.0f}%, и все три названы в деталях")
 
 sloppy, _ = run_fake(bad_args_at=(2, 5))
@@ -494,6 +634,29 @@ assert not dead.available and dead.error
 assert len(dead.steps) == 3, "обрыв прерывает серию, а не подставляет нули"
 assert dead.tool_accuracy == 100.0, "успевшие пройти ходы сохраняют вердикт"
 ok(f"обрыв связи прерывает траекторию на шаге 4: {dead.error}")
+
+# Шаблон чата и нехватка контекста дают отказ на одном и том же шаге, но
+# лечатся разным, и путать их нельзя. До этой ветки первая же ошибка со второго
+# шага объявлялась находкой про `tool_result`, и на сборке с 8k контекста тест
+# врал про исправный шаблон
+assert context_overflow("BadRequestError: 400 - This model's maximum context "
+                        "length is 8192 tokens"), "прямой отказ по длине не опознан"
+assert context_overflow("HTTPError: 400 - the prompt is too long for n_ctx")
+assert not context_overflow("HTTPError: 500 Server Error: tool role is not supported"), \
+    "поломка шаблона чата не имеет права выглядеть нехваткой контекста"
+ok("отказ по длине запроса отличается от отказа шаблона чата по тексту")
+
+cramped, _ = run_fake(overflow_at=14)
+assert cramped.context_error, "отказ по длине обязан быть замечен"
+assert not cramped.template_error, \
+    "нехватку контекста нельзя приписывать шаблону чата: диагноз ложный"
+assert cramped.available and len(cramped.steps) == STEP_COUNT, \
+    "отказ по длине не обрывает серию: первая половина сессии измерена"
+ok(f"сборке не хватило контекста с шага 14: {cramped.context_error[:60]}…")
+
+# И обратное: поломка шаблона по-прежнему опознаётся как поломка шаблона
+assert template.template_error and not template.context_error, template.context_error
+ok("отказ шаблона чата остаётся находкой про шаблон, а не про контекст")
 
 no_seed, _ = run_fake(seed_accepted=False)
 assert not no_seed.determinism_guaranteed, "отказ от seed обязан дойти до результата"

@@ -20,6 +20,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from core.agent_trajectory import (
     CACHED_TOKENS_HINT,
     MIN_HISTORY_TOKENS,
+    REQUIRED_CONTEXT_TOKENS,
     AgentTrajectoryTester,
     step_details,
 )
@@ -35,6 +36,8 @@ from core.quality import (
     QualityTester,
     block_details,
 )
+from core.trajectory_data import TOOLS as TRAJECTORY_TOOLS
+from core.trajectory_data import STEP_COUNT
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +55,26 @@ logger = logging.getLogger(__name__)
 #     три одинаковых запроса с общим зерном дают побайтно один ответ.
 #     Заодно ушло расхождение между клиентами: langchain мерил скорость
 #     на `temperature 0.1`, а SSE-клиент латентность — на нуле.
+#
+#     Ею же выровнены тела запросов у двух клиентов целиком — отчёт ставит
+#     их числа рядом как одно измерение, а меряли они разное. В тестах
+#     скорости появился потолок ответа `GENERATION_MAX_TOKENS` (без него
+#     доля префилла в скорости зависела от того, сколько модель решила
+#     написать — при заданной методикой температуре длина держалась почти
+#     постоянной и это не было видно); рассуждения выключаются и там
+#     (`enable_thinking: false`, у Ollama `think: false`), а не только
+#     в латентности; «с SO» означает строгую JSON-схему, ту же, что
+#     в проверке исправности сборки, а не свободный `json_mode`, который
+#     дешевле грамматики. Все шесть чисел скорости из-за этого поехали
+#     относительно версии 2.
+#
+#     Сюда же — выросшая агентская траектория: 26 ходов против 12, 25 схем
+#     инструментов против 16 (19 рабочих плюс 6 приманок, которых не ждёт
+#     ни один ход), история последнего шага около 28 тысяч токенов вместо
+#     восьми. На восьми тысячах движок о себе ничего не рассказывает: столько
+#     набирает получасовая сессия, а ломается сборка на многочасовой. Числа
+#     теста со старыми несопоставимы, и сборке теперь нужно не меньше
+#     `REQUIRED_CONTEXT_TOKENS` контекста, иначе тест пропускается с причиной.
 # 2 — префилл считается по наклону прямой на лестнице длин промпта, а не как
 #     `prompt_tokens / TTFT`; рядом появились накладные расходы и R². Замеры
 #     детерминированы: temperature 0.0, фиксированный seed, анти-кэш-маркер
@@ -181,13 +204,51 @@ class TestSpec:
 # раскладка результата по ключам реестра и определение статуса.
 
 
+def _speed_outcome(context: RunContext, result: Dict,
+                   metrics: Dict[str, object]) -> TestOutcome:
+    """
+    Статус замера скорости по тому, сколько запросов дошло до движка
+
+    Четыре исхода, и различать их обязательно. Движок не принял строгую
+    JSON-схему — `skipped` с причиной: число, снятое свободным JSON, означало
+    бы не то, что написано в колонке, а тихо подставить другой механизм хуже
+    пустой клетки. Не дошло ни одного запроса — `failed`. Не дошла часть —
+    `unreliable`: средняя посчитана по остальным, и класть её на один график
+    с полными замерами нельзя. Всё дошло — `ok`.
+    """
+    rejected = result.get('schema_rejected') or ""
+    # Откат клиента на минимальное тело роняет и `seed`: об этом обязан узнать
+    # прогон целиком, иначе строка молча встанет рядом с сопоставимыми
+    details = {'determinism_guaranteed': result.get('determinism_guaranteed', True)}
+    if rejected:
+        context.report(f"Тест «с SO» пропущен — {rejected}")
+        return TestOutcome(status=STATUS_SKIPPED, reason=rejected, details=details)
+
+    attempted = int(result.get('attempted') or 0)
+    failed = int(result.get('failed') or 0)
+
+    if attempted and failed >= attempted:
+        return TestOutcome(
+            status=STATUS_FAILED, details=details,
+            reason=f"ни один из {attempted} запросов не дошёл до движка")
+    if failed:
+        reason = (f"{failed} из {attempted} запросов не дошли до движка "
+                  f"или не дали ни одного токена ответа: "
+                  f"средняя посчитана по остальным")
+        context.report(f"Замер неполон — {reason}")
+        return TestOutcome(status=STATUS_UNRELIABLE, metrics=metrics, reason=reason,
+                           details=details)
+
+    return TestOutcome(status=STATUS_OK, metrics=metrics, details=details)
+
+
 def _run_seq_no_so(context: RunContext) -> TestOutcome:
     """Последовательные запросы обычным текстом"""
     context.report("Запуск последовательного теста (без SO)...")
     result = context.throughput.run_sequential(
         num_runs=context.config.runs, use_structured_output=False
     )
-    return TestOutcome(status=STATUS_OK, metrics={'seq_no_so': result['avg_speed']})
+    return _speed_outcome(context, result, {'seq_no_so': result['avg_speed']})
 
 
 def _run_seq_so(context: RunContext) -> TestOutcome:
@@ -196,7 +257,7 @@ def _run_seq_so(context: RunContext) -> TestOutcome:
     result = context.throughput.run_sequential(
         num_runs=context.config.runs, use_structured_output=True
     )
-    return TestOutcome(status=STATUS_OK, metrics={'seq_so': result['avg_speed']})
+    return _speed_outcome(context, result, {'seq_so': result['avg_speed']})
 
 
 def _parallel_metrics(context: RunContext, use_structured_output: bool,
@@ -207,13 +268,16 @@ def _parallel_metrics(context: RunContext, use_structured_output: bool,
     Обе величины снимаются с одного и того же прогона. Пропускная способность
     попадает в результат нулём, если её чекбокс снят: колонка появилась позже
     остальных, и ноль отличает «не просили» от «тест не запускали» (пусто).
+
+    Отказ движка от строгой схемы уносит обе метрики разом: суммарная скорость
+    у них общая, и снимать её с запросов, которые не состоялись, не с чего.
     """
     result = asyncio.run(context.throughput.run_parallel(
         num_parallel=context.config.parallel,
         use_structured_output=use_structured_output,
     ))
     throughput = result['throughput'] if context.enabled('throughput') else 0.0
-    return TestOutcome(status=STATUS_OK, metrics={
+    return _speed_outcome(context, result, {
         speed_key: result['avg_speed'],
         throughput_key: throughput,
     })
@@ -492,16 +556,40 @@ def _run_quality(context: RunContext) -> TestOutcome:
                        reason="; ".join(skipped), error=quality.error)
 
 
+def _no_context_for_trajectory(context: RunContext) -> str:
+    """
+    Сборке не хватает контекста на записанную сессию
+
+    Последний ход траектории — около 28 тысяч токенов входа. На сборке
+    с 8k или 16k контекста вторая половина ходов вернула бы 400 на каждом
+    запросе: точность вызова инструментов уехала бы к нулю не из-за модели,
+    а из-за длины, и тест списал бы это на шаблон чата. Потолок контекста
+    прогон и так читает у движка перед замерами — спросить его дешевле,
+    чем потом разбирать пошаговую разбивку.
+
+    Потолок, который прочитать не удалось, поводом для пропуска не считается:
+    гадать за движок нельзя, а тест сам разберёт отказ по длине.
+    """
+    limit = context.engine_info.context_limit
+    if limit and limit < REQUIRED_CONTEXT_TOKENS:
+        return (f"потолок контекста движка {limit} ток., а последнему ходу "
+                f"траектории нужно около {REQUIRED_CONTEXT_TOKENS}: вторая "
+                "половина сессии не поместилась бы в контекст, и тест мерил бы "
+                "собственную длину, а не работу сборки")
+    return ""
+
+
 def _run_agent_trajectory(context: RunContext) -> TestOutcome:
     """
-    Агентская траектория: двенадцать ходов с растущей историей и инструментами
+    Агентская траектория: ходы с растущей историей и набором инструментов
 
     Траектория фиксированная: история каждого шага записана заранее, модель
     на ход теста не влияет. Свободная сессия дала бы разное число ходов и
     разную длину контекста, и сравнивать по ней конфигурации движка было бы
     нельзя.
     """
-    context.report("Запуск агентской траектории (12 ходов, 16 схем инструментов)...")
+    context.report(f"Запуск агентской траектории ({STEP_COUNT} ходов, "
+                   f"{len(TRAJECTORY_TOOLS)} схем инструментов)...")
 
     tester = AgentTrajectoryTester(context.config.base_url, context.config.model,
                                    context.config.api_key,
@@ -524,6 +612,7 @@ def _run_agent_trajectory(context: RunContext) -> TestOutcome:
         'history_tokens': trajectory.history_tokens,
         'history_long_enough': trajectory.history_long_enough,
         'template_error': trajectory.template_error,
+        'context_error': trajectory.context_error,
         'determinism_guaranteed': trajectory.determinism_guaranteed,
     }
 
@@ -536,6 +625,10 @@ def _run_agent_trajectory(context: RunContext) -> TestOutcome:
     if trajectory.template_error:
         notes.append("шаблон чата не принял результат инструмента в истории: "
                      f"{trajectory.template_error}")
+    if trajectory.context_error:
+        notes.append(f"движок отказал по длине запроса: сессии нужно около "
+                     f"{REQUIRED_CONTEXT_TOKENS} токенов контекста "
+                     f"({trajectory.context_error})")
     if trajectory.steps and not trajectory.history_long_enough:
         notes.append(f"история на последнем шаге {trajectory.history_tokens} ток. "
                      f"при целевых {MIN_HISTORY_TOKENS}: рост контекста виден плохо")
@@ -544,9 +637,11 @@ def _run_agent_trajectory(context: RunContext) -> TestOutcome:
         status = STATUS_FAILED
     elif not trajectory.steps:
         status = STATUS_FAILED
-    elif trajectory.template_error:
-        # Числа посчитались, но сессия шла по нерабочему шаблону: публиковать
-        # их наравне с обычными нельзя. Это находка теста, а не сбой прогона
+    elif trajectory.template_error or trajectory.context_error:
+        # Числа посчитались, но часть сессии не состоялась: по нерабочему
+        # шаблону чата или по нехватке контекста. Публиковать их наравне
+        # с обычными нельзя — в первом случае это находка теста, во втором
+        # свойство сборки, и оба видны только из причины
         status = STATUS_UNRELIABLE
     else:
         status = STATUS_OK
@@ -1145,28 +1240,40 @@ TESTS: Tuple[TestSpec, ...] = (
         run=_run_quality,
         default_enabled=False,
     ),
-    # Тест идёт две-три минуты: ходов всего двенадцать, но история к концу
-    # вырастает до восьми тысяч токенов, и каждый ход платит за её чтение.
-    # По умолчанию выключен: он отвечает на вопрос «как сборка держит длинную
-    # агентскую сессию», а не «как быстро она отвечает»
+    # Тест идёт от полутора до семи минут: ходов столько, сколько их в
+    # `STEP_COUNT`, история к концу вырастает примерно до двадцати восьми тысяч,
+    # и каждый ход платит
+    # за её чтение. Разброс — это и есть работа кэша префикса: со включённым
+    # кэшем ход дочитывает только новый кусок, без него каждый раз перечитывает
+    # всю переписку заново. По умолчанию выключен: он отвечает на вопрос
+    # «как сборка держит длинную агентскую сессию», а не «как быстро
+    # она отвечает»
     TestSpec(
         id="agent_trajectory",
         title="Агентская траектория: инструменты на растущей истории",
         short_title="агентская траектория",
         description=(
-            "Двенадцать ходов заранее записанной рабочей сессии агента: шестнадцать "
-            "инструментов в каждом запросе, история растёт до восьми тысяч токенов. "
-            "Ловит то, чего не видно на однократном запросе: как по ходу сессии "
-            "портится вызов инструментов, работает ли кэш и цел ли шаблон чата."
+            f"{STEP_COUNT} ходов заранее записанной рабочей сессии агента: "
+            f"{len(TRAJECTORY_TOOLS)} инструментов в каждом запросе, история "
+            "растёт почти "
+            "до двадцати восьми тысяч токенов. Ловит то, чего не видно на однократном "
+            "запросе: как по ходу сессии портится вызов инструментов, работает "
+            "ли кэш и цел ли шаблон чата."
         ),
         explainer=(
             "Тест изображает рабочую сессию агента — такого, каким пользуются "
-            "внутри редактора кода: двенадцать ходов подряд, в каждом запросе "
-            "шестнадцать описаний инструментов (чтение и правка файлов, поиск по "
-            "репозиторию, запуск тестов, git, запрос к базе), а история переписки "
-            "растёт от двух до почти девяти тысяч токенов. Сценарий деловой: "
-            "ночной импорт накладных упал, надо по журналу найти причину, поправить "
-            "файл, прогнать тесты, закоммитить и завести задачу в трекере. Сессия "
+            f"внутри редактора кода: {STEP_COUNT} ходов подряд, в каждом запросе "
+            f"{len(TRAJECTORY_TOOLS)} описаний инструментов (чтение и правка "
+            "файлов, поиск по "
+            "репозиторию, запуск тестов, git, запрос к базе, чтение метрик, "
+            "ожидание задания планировщика, комментарий в ревью), а история "
+            "переписки растёт от двух до двадцати восьми тысяч токенов. Сценарий "
+            "деловой и доигран до конца рабочего дня: ночной импорт накладных упал, "
+            "надо по журналу найти причину, поправить файл, прогнать тесты, "
+            "закоммитить, завести задачу, починить упавший тест, дотянуть правку "
+            "до второго контура, ответить в ревью, выложить сборку на предпрод, "
+            "дождаться ночного задания, посмотреть метрики, откатить неудачную "
+            "часть и предупредить дежурных. Сессия "
             "записана заранее и целиком: ответы «ассистента» и результаты "
             "инструментов — заготовленные константы, на самом деле ничего не "
             "исполняется, а ответ модели идёт только в оценку и на дальнейший ход "
@@ -1180,7 +1287,13 @@ TESTS: Tuple[TestSpec, ...] = (
             "результат стоит начиная с переиспользования кэша: у правильно "
             "настроенной сборки оно около 90%, а падение до четверти означает, что "
             "каждый ход перечитывает всю историю заново — и время хода вырастает "
-            "вдвое. Точность вызова инструментов у исправной сборки стопроцентная, "
+            "вдвое. Часть объявленных инструментов — приманки: их не ждёт ни один "
+            "ход сессии, но по имени и описанию они соседние с настоящими "
+            "(«хвост журнала» рядом с чтением журнала, «применить патч» рядом "
+            "с правкой файла). Взятая приманка — это заведомая ошибка выбора, "
+            "а не сбившийся порядок ходов, и именно она отличает сломанный "
+            "шаблон чата от невезения. "
+            "Точность вызова инструментов у исправной сборки стопроцентная, "
             "просадка ниже девяноста — повод смотреть пошаговую разбивку; а рост "
             "времени ожидания меньше единицы не ошибка, а признак работающего кэша: "
             "первый ход платит за холодное чтение всей истории, следующие "
@@ -1238,6 +1351,7 @@ TESTS: Tuple[TestSpec, ...] = (
             ),
         ),
         run=_run_agent_trajectory,
+        skip_reason=_no_context_for_trajectory,
         default_enabled=False,
     ),
 )

@@ -10,7 +10,8 @@
 
 import json
 import logging
-from typing import Dict, List, Optional
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -19,12 +20,19 @@ import requests
 from core.context import MODE_NETWORK, RunConfig
 from core.registry import (
     METHODOLOGY_VERSION,
+    OWNER_BY_METRIC,
     PORTAL_BASE,
     PORTAL_EXTENDED,
     PORTAL_SPECIAL,
+    STATUS_FAILED,
+    STATUS_SKIPPED,
+    STATUS_UNRELIABLE,
     all_metrics,
 )
 from storage import references
+
+if TYPE_CHECKING:  # только ради подсказки типа: разбору нужны одни статусы
+    from runner.result import RunResult
 
 logger = logging.getLogger(__name__)
 
@@ -77,14 +85,105 @@ def extended_metrics_payload(results: Dict) -> Dict:
 
 
 def base_metrics_payload(results: Dict) -> Dict:
-    """Метрики, которые портал принимает с самой первой версии"""
+    """
+    Метрики, которые портал принимает с самой первой версии
+
+    Незапущенный тест уходит нулём: поля обязательные, null портал
+    не принимает. Ноль при этом врёт — он неотличим от замеренного, — поэтому
+    отправку такого набора спрашивают у человека. Что именно уедет нулём,
+    считает `base_metrics_review`; вызывать её надо **до** сборки payload.
+    """
     payload = {}
     for metric in all_metrics():
         if metric.portal_mode != PORTAL_BASE:
             continue
-        # Незапущенный тест уходит нулём — портал не принимает null
         payload[metric.portal_field] = round(results.get(metric.key) or 0, 2)
     return payload
+
+
+# Что не так с базовой метрикой перед отправкой
+METRIC_MISSING = "missing"
+METRIC_UNRELIABLE = "unreliable"
+
+
+@dataclass(frozen=True)
+class BaseMetricNote:
+    """Одна базовая метрика, о которой надо предупредить перед отправкой"""
+
+    key: str
+    # Поле портала — им строка на портале и будет названа
+    field: str
+    # Подпись метрики из реестра: человеку она знакома по «Результатам»
+    title: str
+    # METRIC_MISSING — числа нет вовсе, портал получит ноль;
+    # METRIC_UNRELIABLE — число есть, но замер неполон
+    kind: str
+    # Статус теста-владельца, если схема прогона известна
+    status: str
+    # Почему так вышло — словами теста, а не нашими
+    reason: str
+
+
+def _missing_reason(status: str) -> str:
+    """Объяснение по умолчанию, когда своей причины у теста не нашлось"""
+    if status == STATUS_SKIPPED:
+        return "тест не запускался"
+    if status == STATUS_FAILED:
+        return "тест не дал данных"
+    return "числа в прогоне нет"
+
+
+def base_metrics_review(results: Dict,
+                        run: Optional["RunResult"] = None) -> List[BaseMetricNote]:
+    """
+    Базовые метрики, о которых надо предупредить до отправки на портал
+
+    Пока замеры скорости всегда заканчивались статусом `ok`, ветка `or 0`
+    в сборке payload была недостижима. Теперь движок, не принявший строгую
+    JSON-схему, оставляет метрику пустой — и на портале она навсегда станет
+    нулём, неотличимым от честно замеренного. Ни обновить, ни удалить запись
+    портал не умеет, поэтому решать надо до отправки.
+
+    Статус теста-владельца берётся из схемы прогона, если она есть. Её нет
+    у строк, поднятых из времён CSV, — тогда о метрике известно только то,
+    что числа у неё нет, и этого уже достаточно.
+
+    Args:
+        results: плоский словарь метрик прогона
+        run: схема прогона со статусами тестов; None — статусы неизвестны
+
+    Returns:
+        Заметки в порядке реестра — том же, в каком идут колонки: так
+        перечисление в окне читается подряд, а не вразнобой. Пустой список
+        означает «весь базовый набор замерен, спрашивать не о чем».
+    """
+    notes = []
+    for metric in all_metrics():
+        if metric.portal_mode != PORTAL_BASE:
+            continue
+
+        outcome = None
+        if run is not None:
+            outcome = run.tests.get(OWNER_BY_METRIC.get(metric.key, ""))
+        status = outcome.status if outcome else ""
+        reason = (outcome.reason or outcome.error) if outcome else ""
+
+        # Ноль, посчитанный замером, — честное число: пустым считается только
+        # отсутствие значения, а не его величина
+        if results.get(metric.key) is None:
+            notes.append(BaseMetricNote(
+                key=metric.key, field=metric.portal_field, title=metric.title,
+                kind=METRIC_MISSING, status=status,
+                reason=reason or _missing_reason(status),
+            ))
+        elif status == STATUS_UNRELIABLE:
+            notes.append(BaseMetricNote(
+                key=metric.key, field=metric.portal_field, title=metric.title,
+                kind=METRIC_UNRELIABLE, status=status,
+                reason=reason or "замер неполон",
+            ))
+
+    return notes
 
 
 class ApiDataManager:
