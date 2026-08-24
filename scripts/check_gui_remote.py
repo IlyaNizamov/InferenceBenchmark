@@ -233,6 +233,15 @@ def _ini_settings(organization: str, name: str) -> QSettings:
 
 window_module.QSettings = _ini_settings
 
+# Портал закрыл создание записей от анонимов, и окно спрашивает вход до
+# отправки. Проверкам отправки вход нужен «уже выполненным»: настоящий его
+# путь лежит через браузер и проверяется отдельно, в `check_auth_math.py`
+authorized = _ini_settings("LLMBenchmark", "BenchmarkGUI")
+authorized.setValue("auth_access_token", "access.token.proverki")
+authorized.setValue("auth_refresh_token", "refresh.token.proverki")
+authorized.setValue("auth_email", "proverka@nizamov.school")
+authorized.sync()
+
 window = MainWindow()
 # Qt отдаёт путь через прямые слэши, а pathlib на Windows — через обратные
 assert TEMP.as_posix() in window.settings.fileName(), window.settings.fileName()
@@ -1126,6 +1135,52 @@ ok("запись завелась сама, и в конфиг уехали ло
 # Возвращаем окно в состояние «прогон не идёт»: дальше проверяется портал
 window.start_button.setEnabled(True)
 window.progress_bar.setVisible(False)
+
+
+print()
+print("Вход в аккаунт портала")
+
+assert window.is_authorized(), "проверка поднимает окно уже вошедшим"
+assert window.auth_button.text() == "Выйти", window.auth_button.text()
+assert "proverka@nizamov.school" in window.auth_status_label.text(), \
+    window.auth_status_label.text()
+ok("подпись и кнопка показывают вошедшего пользователя")
+
+window.toggle_authorization()
+assert not window.is_authorized(), "«Выйти» обязана забыть токен"
+assert window.auth_button.text() == "Войти", window.auth_button.text()
+assert not window.settings.value("auth_refresh_token", "", type=str), \
+    "вместе с доступом забывается и токен обновления"
+ok("выход из аккаунта забывает оба токена и возвращает кнопку «Войти»")
+
+# Без входа отправка не должна даже пытаться уйти в сеть: 401 от портала
+# человек увидел бы сетевой ошибкой, а справочники уехали бы наполовину
+portal_calls.clear()
+dialogs.clear()
+question_answer = QMessageBox.StandardButton.No
+window.push_references_to_portal()
+kind, title, text = last_dialog()
+assert kind == "question" and title == "Нужен вход в аккаунт", last_dialog()
+assert "пароль" in text.lower(), text
+assert not portal_calls, portal_calls
+ok("без входа выгрузка справочников остановлена вопросом, а не отказом портала")
+
+portal_calls.clear()
+dialogs.clear()
+window.send_results_to_api()
+assert last_dialog()[1] == "Нужен вход в аккаунт", last_dialog()
+assert not portal_calls, portal_calls
+ok("без входа отправка результатов тоже останавливается до сети")
+
+# Возвращаем вход: дальше проверяется сам обмен, а не гейт
+window.settings.setValue("auth_access_token", "access.token.proverki")
+window.settings.setValue("auth_refresh_token", "refresh.token.proverki")
+window.settings.setValue("auth_email", "proverka@nizamov.school")
+window.update_auth_status()
+assert window.is_authorized()
+assert window.api_manager.is_authenticated, \
+    "портал берёт токен у окна функцией — иначе вход до него не доедет"
+ok("портал видит токен окна и подставит его в заголовок записи")
 
 
 print()

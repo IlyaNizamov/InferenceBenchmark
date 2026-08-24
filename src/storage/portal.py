@@ -11,7 +11,7 @@
 import json
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -39,6 +39,32 @@ logger = logging.getLogger(__name__)
 
 BASE_API_URL = "https://nizamov.school/inference_benchmark/"
 RESULTS_API_URL = BASE_API_URL + "results/"
+
+
+def bearer_headers(token: Optional[str]) -> Dict[str, str]:
+    """
+    Заголовок с токеном доступа — или пустой набор, если токена нет
+
+    Портал перестал принимать записи от анонимов, и создание строки уходит
+    с токеном, полученным входом через браузер (`app.oauth`). Чтение
+    справочников осталось открытым: токен там не нужен и не подставляется.
+
+    Отдельно проверяется алфавит токена. HTTP-заголовки передаются в latin-1,
+    и значение с кириллицей роняет `http.client` изнутри `requests` обычным
+    `UnicodeEncodeError` — не `RequestException`, поэтому мимо разбора сетевых
+    отказов он прошёл бы наружу трассировкой. Тем же приёмом защищён токен
+    сервиса в `app.transport._check_ready`; JWT не-ASCII содержать не должен,
+    но проверка стоит копейки, а поймать такое в бою нечем.
+    """
+    if not token:
+        return {}
+    try:
+        token.encode("latin-1")
+    except UnicodeEncodeError:
+        logger.error("В токене доступа есть буквы вне латиницы — заголовок HTTP "
+                     "такое не передаёт, запрос уйдёт без авторизации")
+        return {}
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _fields(mode: str) -> tuple:
@@ -191,12 +217,63 @@ class ApiDataManager:
 
     BASE_URL = BASE_API_URL
 
-    def __init__(self):
+    def __init__(self, token_provider: Optional[Callable[[], Optional[str]]] = None,
+                 refresh_callback: Optional[Callable[[], Optional[str]]] = None):
+        """
+        Args:
+            token_provider: откуда брать текущий токен доступа. Функция, а не
+                строка, и не `QSettings`: `storage` про Qt не знает и знать
+                не должен, а токен между вызовами меняется — после входа
+                и после обновления
+            refresh_callback: чем обновить протухший токен. Вызывается ровно
+                один раз на запрос, при ответе 401
+        """
+        self._token_provider = token_provider
+        self._refresh_callback = refresh_callback
         self.models = []
         self.inference_types = []
         self.inference_versions = []
         self.gpu_models = []
         self.results = []
+
+    @property
+    def is_authenticated(self) -> bool:
+        """Есть ли токен: спрашивается до отправки, а не после отказа портала"""
+        return bool(self._access_token())
+
+    def _access_token(self) -> Optional[str]:
+        """Текущий токен доступа или None"""
+        if not self._token_provider:
+            return None
+        try:
+            return self._token_provider()
+        except Exception as e:  # noqa: BLE001 — источник токена не наша забота
+            logger.error("Не удалось получить токен доступа: %s", e)
+            return None
+
+    def _post_with_auth(self, url: str, data: Dict):
+        """
+        POST с токеном и одним повтором после 401
+
+        Повтор ровно один: обновлённый токен, который портал снова не принял,
+        обновлять второй раз бессмысленно — получился бы круг на протухшем
+        входе вместо честного отказа.
+        """
+        response = requests.post(url, json=data,
+                                 headers=bearer_headers(self._access_token()))
+        if response.status_code != 401 or not self._refresh_callback:
+            return response
+
+        try:
+            token = self._refresh_callback()
+        except Exception as e:  # noqa: BLE001 — обновление тоже ходит в сеть
+            logger.error("Не удалось обновить токен доступа: %s", e)
+            return response
+        if not token:
+            return response
+
+        logger.info("Портал ответил 401 — токен обновлён, повторяю запрос")
+        return requests.post(url, json=data, headers=bearer_headers(token))
 
     def fetch_data(self):
         """
@@ -239,7 +316,7 @@ class ApiDataManager:
         """Создает новую запись в API"""
         url = self.BASE_URL + endpoint
         try:
-            response = requests.post(url, json=data)
+            response = self._post_with_auth(url, data)
             response.raise_for_status()
             return response.json()
         except requests.RequestException as e:
@@ -403,9 +480,57 @@ class PortalClient:
     портал принимает только идентификаторы, а прогон знает одни имена.
     """
 
-    def __init__(self, base_url: str = BASE_API_URL):
+    def __init__(self, base_url: str = BASE_API_URL,
+                 token_provider: Optional[Callable[[], Optional[str]]] = None,
+                 refresh_callback: Optional[Callable[[], Optional[str]]] = None):
         self.base_url = base_url
         self.results_url = base_url + "results/"
+        # Токен здесь тот же и по той же причине, что в `ApiDataManager`:
+        # портал больше не принимает записи от анонимов. Клиент пока никем
+        # не используется — он для сервиса на GPU-сервере, — но оставить его
+        # без авторизации значит подложить грабли тому, кто его подключит
+        self._token_provider = token_provider
+        self._refresh_callback = refresh_callback
+
+    def _access_token(self) -> Optional[str]:
+        """Текущий токен доступа или None"""
+        if not self._token_provider:
+            return None
+        try:
+            return self._token_provider()
+        except Exception as e:  # noqa: BLE001 — источник токена не наша забота
+            logger.error("Не удалось получить токен доступа: %s", e)
+            return None
+
+    def _headers(self, token: Optional[str] = None) -> Dict[str, str]:
+        """Заголовки записи: тип содержимого и токен, если он есть"""
+        headers = {"Content-Type": "application/json"}
+        headers.update(bearer_headers(token if token is not None
+                                      else self._access_token()))
+        return headers
+
+    def _open_with_auth(self, url: str, data: bytes):
+        """
+        POST с токеном и одним повтором после 401
+
+        Повтор ровно один — по той же причине, что и в `ApiDataManager`:
+        обновлённый токен, который портал снова не принял, обновлять второй
+        раз бессмысленно.
+        """
+        try:
+            return urlopen(Request(url, data=data, headers=self._headers()))
+        except HTTPError as e:
+            if e.code != 401 or not self._refresh_callback:
+                raise
+            try:
+                token = self._refresh_callback()
+            except Exception as refresh_error:  # noqa: BLE001 — обновление тоже ходит в сеть
+                logger.error("Не удалось обновить токен доступа: %s", refresh_error)
+                raise e from None
+            if not token:
+                raise
+            logger.info("Портал ответил 401 — токен обновлён, повторяю запрос")
+            return urlopen(Request(url, data=data, headers=self._headers(token)))
 
     def _fetch_api_data(self, endpoint: str) -> List[Dict]:
         """Получает данные из API"""
@@ -430,8 +555,7 @@ class PortalClient:
         url = self.base_url + endpoint
         try:
             json_data = json.dumps(data).encode("utf-8")
-            req = Request(url, data=json_data, headers={"Content-Type": "application/json"})
-            with urlopen(req) as resp:
+            with self._open_with_auth(url, json_data) as resp:
                 response_data = json.loads(resp.read().decode('utf-8'))
                 # Assuming the response contains the created object with an ID
                 return response_data.get('id')
@@ -562,9 +686,8 @@ class PortalClient:
     def send_payload(self, payload: Dict) -> bool:
         """Один POST с результатами; True — сервер принял"""
         data = json.dumps(payload).encode("utf-8")
-        req = Request(self.results_url, data=data, headers={"Content-Type": "application/json"})
         try:
-            with urlopen(req) as resp:
+            with self._open_with_auth(self.results_url, data) as resp:
                 logger.info("Результаты отправлены на %s (HTTP %d)", self.results_url, resp.status)
                 return True
         except HTTPError as e:
@@ -574,6 +697,10 @@ class PortalClient:
                                "повторяю отправку без новых метрик")
                 trimmed = {k: v for k, v in payload.items() if k not in EXTENDED_METRIC_FIELDS}
                 return self.send_payload(trimmed)
+            if e.code == 401:
+                logger.error("Портал не принял результаты: нужен вход в аккаунт "
+                             "nizamov.school (кнопка «Войти» на «Параметрах»)")
+                return False
             logger.error("Ошибка при отправке результатов: HTTP %d — %s", e.code, e.reason)
             return False
         except URLError as e:

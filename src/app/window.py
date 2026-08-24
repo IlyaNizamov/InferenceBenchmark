@@ -8,8 +8,10 @@
 """
 
 import logging
+import time
 from typing import Dict, Optional
 
+import requests
 from PyQt6.QtCore import QSettings, Qt
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import (
@@ -19,6 +21,11 @@ from PyQt6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout, QWidget
 )
 
+from app.oauth import (
+    DEFAULT_API_BASE_URL,
+    DEFAULT_SITE_BASE_URL,
+    HTTP_TIMEOUT,
+)
 from app.report_view import ReportView
 from app.theme import apply_dark_title_bar
 from app.transport import (
@@ -28,7 +35,7 @@ from app.transport import (
     Transport,
     TransportError,
 )
-from app.worker import BenchmarkWorker, ExpressWorker
+from app.worker import AuthWorker, BenchmarkWorker, ExpressWorker
 from core.context import MODE_LOCAL, MODE_NETWORK, RunConfig
 from core.environment import SOURCE_ENGINE
 from core.express import DEFAULT_MAX_TOKENS, DEFAULT_PROMPT
@@ -78,9 +85,21 @@ class MainWindow(QMainWindow):
         self.setGeometry(100, 100, 1200, 800)
         self.setMinimumSize(900, 600)
 
+        # Адреса сайта и API — полями, а не константами: на локальном стенде
+        # они другие, а трогать `BASE_API_URL` ради этого нельзя
+        self.site_base_url = DEFAULT_SITE_BASE_URL
+        self.api_base_url = DEFAULT_API_BASE_URL
+        # Поток входа в аккаунт: живёт только пока человек в браузере
+        self.auth_worker: Optional[AuthWorker] = None
+
         # Портал нужен только для обмена: справочники живут в локальной базе,
-        # а на портал уезжают по кнопке. Без сети приложение работает целиком
-        self.api_manager = ApiDataManager()
+        # а на портал уезжают по кнопке. Без сети приложение работает целиком.
+        # Токен отдаётся функциями, а не значением: он меняется после входа
+        # и после обновления, а `storage` про настройки Qt не знает
+        self.api_manager = ApiDataManager(
+            token_provider=self.stored_access_token,
+            refresh_callback=self.refresh_access_token,
+        )
         # Справочники, прочитанные из базы. Ключи те же, что были у портала:
         # 'models', 'inference_types', 'inference_versions', 'gpu_models'.
         # Заполняются в `load_references` — виджетов на момент конструктора ещё нет
@@ -113,6 +132,7 @@ class MainWindow(QMainWindow):
         self.init_ui()
         self.load_references()
         self.load_settings()
+        self.update_auth_status()
         self.load_history()
 
     def init_ui(self):
@@ -268,6 +288,25 @@ class MainWindow(QMainWindow):
         self.service_status_label.setWordWrap(True)
         service_form.addRow("", self.service_status_label)
 
+        # Вход в аккаунт портала: рядом с полями агента, потому что отвечает
+        # на такой же вопрос — чем приложение доказывает, что ему можно
+        self.auth_group = QGroupBox("Аккаунт nizamov.school")
+        auth_form = QFormLayout(self.auth_group)
+        auth_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+
+        self.auth_button = QPushButton("Войти")
+        self.auth_button.setToolTip(
+            "Открывает браузер на странице подтверждения. Пароль от сайта "
+            "приложение не спрашивает и не хранит"
+        )
+        self.auth_button.clicked.connect(self.toggle_authorization)
+        auth_form.addRow("", self.auth_button)
+
+        self.auth_status_label = QLabel("Не авторизован")
+        self.auth_status_label.setObjectName("test_hint")
+        self.auth_status_label.setWordWrap(True)
+        auth_form.addRow("", self.auth_status_label)
+
         # Опциональные параметры
         optional_group = QGroupBox("Дополнительные параметры")
         optional_form = QFormLayout(optional_group)
@@ -352,6 +391,7 @@ class MainWindow(QMainWindow):
 
         params_layout.addWidget(params_group)
         params_layout.addWidget(self.service_group)
+        params_layout.addWidget(self.auth_group)
         params_layout.addWidget(optional_group)
         params_layout.addWidget(tests_group)
         params_layout.addWidget(self.start_button)
@@ -1843,6 +1883,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "Нет результатов для отправки")
             return
 
+        # Портал закрыл создание записей от анонимов: без входа запрос всё
+        # равно вернётся отказом, только объяснением это не будет
+        if not self.require_authorization("Отправка результатов на портал"):
+            return
+
         # Прогон, уже уехавший на портал, отправляется второй раз только
         # осознанно: обновлять записи портал не умеет — у его API есть лишь
         # список и создание, эндпоинта отдельной записи нет вовсе. Значит
@@ -2016,6 +2061,206 @@ class MainWindow(QMainWindow):
 
         self.load_history()
         return ""
+
+    # --- Вход в аккаунт портала ----------------------------------------------
+    #
+    # Пароль от сайта в приложение не вводится никогда: вход идёт в браузере,
+    # а сюда возвращается только токен. Хранится он там же, где токен сервиса —
+    # в настройках приложения открытым текстом, и об этом сказано в readme
+
+    def stored_access_token(self) -> Optional[str]:
+        """Токен доступа из настроек или None. Отдаётся порталу функцией"""
+        token = self.settings.value("auth_access_token", "", type=str)
+        return token or None
+
+    def stored_refresh_token(self) -> Optional[str]:
+        """Токен обновления из настроек или None"""
+        token = self.settings.value("auth_refresh_token", "", type=str)
+        return token or None
+
+    def is_authorized(self) -> bool:
+        """Есть ли токен: спрашивается до отправки, а не после отказа портала"""
+        return bool(self.stored_access_token())
+
+    def store_authorization(self, result, email: str = ""):
+        """Кладёт выданные токены в настройки"""
+        self.settings.setValue("auth_access_token", result.access)
+        self.settings.setValue("auth_refresh_token", result.refresh)
+        self.settings.setValue("auth_expires_at", float(result.expires_at))
+        if email:
+            self.settings.setValue("auth_email", email)
+
+    def forget_authorization(self):
+        """Забывает токены: выход из аккаунта и протухший вход — это одно"""
+        for key in ("auth_access_token", "auth_refresh_token",
+                    "auth_expires_at", "auth_email"):
+            self.settings.remove(key)
+        self.update_auth_status()
+
+    def update_auth_status(self):
+        """Приводит подпись и кнопку в соответствие с тем, есть ли токен"""
+        # Виджеты появляются позже конструктора: подпись зовётся и до того,
+        # как вкладка собрана
+        if not hasattr(self, "auth_status_label"):
+            return
+
+        if not self.is_authorized():
+            self.auth_status_label.setText(
+                "Не авторизован. Портал принимает результаты и справочники "
+                "только от вошедшего пользователя."
+            )
+            self.auth_button.setText("Войти")
+            return
+
+        email = self.settings.value("auth_email", "", type=str)
+        self.auth_status_label.setText(
+            f"Авторизован: {email}" if email else "Авторизован"
+        )
+        self.auth_button.setText("Выйти")
+
+    def toggle_authorization(self):
+        """Кнопка «Войти»/«Выйти»"""
+        if self.is_authorized():
+            self.forget_authorization()
+            self.status_bar.showMessage("Выход из аккаунта портала выполнен")
+            return
+        self.start_authorization()
+
+    def start_authorization(self):
+        """Запускает вход через браузер в отдельном потоке"""
+        if self.auth_worker and self.auth_worker.isRunning():
+            self.status_bar.showMessage("Вход уже запущен: подтвердите его в браузере")
+            return
+
+        self.auth_button.setEnabled(False)
+        self.auth_status_label.setText("Открываю браузер: подтвердите вход на сайте")
+        self.status_bar.showMessage("Вход в аккаунт портала...")
+
+        self.auth_worker = AuthWorker(site_base_url=self.site_base_url,
+                                      api_base_url=self.api_base_url)
+        self.auth_worker.progress.connect(self.on_auth_progress)
+        self.auth_worker.finished.connect(self.on_auth_finished)
+        self.auth_worker.error.connect(self.on_auth_error)
+        self.auth_worker.start()
+
+    def on_auth_progress(self, message: str):
+        """Ход входа — в строке состояния и в логе"""
+        self.status_bar.showMessage(message)
+        self.log_text.append(message)
+
+    def on_auth_finished(self, result):
+        """Вход состоялся: токены в настройки, почта — на экран"""
+        # Почта спрашивается тем же токеном не ради надписи: это единственное
+        # доказательство, что выданный токен на портале действительно работает,
+        # а не просто вернулся из обмена
+        email = self.fetch_account_email(result.access)
+        self.store_authorization(result, email)
+        self.auth_button.setEnabled(True)
+        self.update_auth_status()
+        self.status_bar.showMessage(
+            f"Вход выполнен: {email}" if email else "Вход выполнен"
+        )
+        self.log_text.append("Вход в аккаунт nizamov.school выполнен")
+
+    def on_auth_error(self, message: str):
+        """Вход не состоялся: объясняем словами и оставляем как было"""
+        self.auth_button.setEnabled(True)
+        self.update_auth_status()
+        self.status_bar.showMessage("Вход не выполнен")
+        self.log_text.append(f"Вход не выполнен: {message}")
+        QMessageBox.warning(self, "Вход в аккаунт", message)
+
+    def fetch_account_email(self, access: str) -> str:
+        """Почта вошедшего пользователя или пустая строка"""
+        url = f"{self.api_base_url}/backend/api/v1/user/"
+        try:
+            response = requests.get(
+                url, headers={"Authorization": f"Bearer {access}"},
+                timeout=HTTP_TIMEOUT,
+            )
+            if response.status_code >= 400:
+                logger.warning("Портал не отдал профиль (HTTP %d)", response.status_code)
+                return ""
+            data = response.json()
+        except (requests.RequestException, ValueError) as e:
+            logger.warning("Не удалось прочитать профиль пользователя: %s", e)
+            return ""
+
+        if isinstance(data, dict):
+            return str(data.get("email") or data.get("username") or "")
+        return ""
+
+    def refresh_access_token(self) -> Optional[str]:
+        """
+        Обновляет токен доступа — портал зовёт это сам при 401
+
+        Возвращается новый токен или None. None означает, что вход протух
+        целиком: старые токены тогда забываются, чтобы кнопка снова
+        предлагала войти, а не молча упиралась в отказы.
+        """
+        refresh = self.stored_refresh_token()
+        if not refresh:
+            return None
+
+        url = f"{self.api_base_url}/api/token/refresh/"
+        try:
+            response = requests.post(url, json={"refresh": refresh},
+                                     timeout=HTTP_TIMEOUT)
+        except requests.RequestException as e:
+            logger.error("Не удалось обновить токен доступа: %s", e)
+            return None
+
+        if response.status_code >= 400:
+            logger.error("Портал не обновил токен (HTTP %d): нужен повторный вход",
+                         response.status_code)
+            self.forget_authorization()
+            return None
+
+        try:
+            data = response.json()
+        except ValueError:
+            logger.error("Портал ответил на обновление токена не в JSON")
+            return None
+
+        access = (data or {}).get("access") or ""
+        if not access:
+            return None
+
+        self.settings.setValue("auth_access_token", access)
+        # Часть установок SimpleJWT обновляет заодно и refresh-токен
+        if (data or {}).get("refresh"):
+            self.settings.setValue("auth_refresh_token", data["refresh"])
+        lifetime = (data or {}).get("lifetime")
+        if lifetime:
+            try:
+                self.settings.setValue("auth_expires_at", time.time() + float(lifetime))
+            except (TypeError, ValueError):
+                pass
+        logger.info("Токен доступа обновлён")
+        return access
+
+    def require_authorization(self, action: str) -> bool:
+        """
+        Проверяет вход до сетевого вызова, а не после отказа портала
+
+        Отправить и получить 401 — тоже способ узнать, что вход нужен, но
+        человек увидел бы сетевую ошибку вместо понятной причины, а справочники
+        успели бы уехать наполовину.
+        """
+        if self.is_authorized():
+            return True
+
+        reply = QMessageBox.question(
+            self, "Нужен вход в аккаунт",
+            f"{action} доступна только вошедшему пользователю nizamov.school.\n\n"
+            "Вход открывает страницу подтверждения в браузере — пароль "
+            "приложение не спрашивает.\n\nВойти сейчас?"
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.start_authorization()
+        else:
+            self.status_bar.showMessage("Отменено: нужен вход в аккаунт портала")
+        return False
 
     def save_settings(self):
         """Сохраняет настройки приложения"""
@@ -2304,6 +2549,9 @@ class MainWindow(QMainWindow):
 
     def push_references_to_portal(self):
         """Отправляет на портал записи, которых там ещё нет"""
+        if not self.require_authorization("Выгрузка справочников на портал"):
+            return
+
         pending = references.pending()
         total = sum(len(rows) for rows in pending.values())
         if not total:

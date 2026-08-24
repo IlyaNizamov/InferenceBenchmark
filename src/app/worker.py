@@ -12,6 +12,14 @@ from typing import Dict
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from app.oauth import (
+    DEFAULT_API_BASE_URL,
+    DEFAULT_CLIENT_ID,
+    DEFAULT_SITE_BASE_URL,
+    DEFAULT_TIMEOUT,
+    AuthError,
+    run_loopback_authorization,
+)
 from app.transport import Transport, TransportError
 from core.context import RunConfig
 from core.express import run_express
@@ -81,6 +89,50 @@ class ExpressWorker(QThread):
             )
         except Exception as e:  # noqa: BLE001 — поток не имеет права умереть молча
             logger.exception("Экспресс-замер упал")
+            self.error.emit(f"{type(e).__name__}: {e}")
+        else:
+            self.finished.emit(result)
+
+
+class AuthWorker(QThread):
+    """
+    Поток входа в аккаунт портала через браузер
+
+    Вход блокирует вызывающего надолго: он ждёт, пока человек подтвердит
+    доступ в браузере, а перед этим может ещё и войти на сайт. В потоке
+    интерфейса такое ожидание заморозило бы окно целиком.
+    """
+
+    progress = pyqtSignal(str)
+    # Результат — объект AuthResult: пара токенов и срок жизни доступа
+    finished = pyqtSignal(object)
+    error = pyqtSignal(str)
+
+    def __init__(self, site_base_url: str = DEFAULT_SITE_BASE_URL,
+                 api_base_url: str = DEFAULT_API_BASE_URL,
+                 client_id: str = DEFAULT_CLIENT_ID,
+                 timeout: float = DEFAULT_TIMEOUT):
+        super().__init__()
+        self.site_base_url = site_base_url
+        self.api_base_url = api_base_url
+        self.client_id = client_id
+        self.timeout = timeout
+
+    def run(self):
+        try:
+            result = run_loopback_authorization(
+                site_base_url=self.site_base_url,
+                api_base_url=self.api_base_url,
+                client_id=self.client_id,
+                timeout=self.timeout,
+                progress=self.progress.emit,
+            )
+        except AuthError as e:
+            # Отказ человека, подменённый ответ и молчание браузера для окна
+            # одинаковы: входа нет, и текст отказа уже написан для человека
+            self.error.emit(str(e))
+        except Exception as e:  # noqa: BLE001 — поток не имеет права умереть молча
+            logger.exception("Вход в аккаунт упал вне обработчика")
             self.error.emit(f"{type(e).__name__}: {e}")
         else:
             self.finished.emit(result)
