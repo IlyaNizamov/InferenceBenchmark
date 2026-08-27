@@ -77,8 +77,55 @@ def _fields(mode: str) -> tuple:
 # и при отказе этот блок отбрасывается целиком
 EXTENDED_METRIC_FIELDS = (
     _fields(PORTAL_EXTENDED) + _fields(PORTAL_SPECIAL)
-    + ('methodology_version', 'measure_mode')
+    + ('methodology_version', 'measure_mode', 'context_curve')
 )
+
+# Тест лестницы длин: его детали и держат кривую по ступеням
+CONTEXT_TEST_ID = 'context_scaling'
+
+
+def context_curve_payload(run: Optional["RunResult"]) -> Optional[List[Dict]]:
+    """
+    Ступени лестницы длин для портала: длина, скорости и признак иголки
+
+    На портале из этой кривой рисуется график «контекст — скорость», а обе
+    просадки становятся подписями к нему. Множитель на удвоение длины,
+    который уезжал до сих пор, одинаково описывает и ровный спад, и обрыв на
+    последней ступени — по нему не видно, где сборка ломается.
+
+    Ответы модели и фактические глубины проб остаются в локальной истории:
+    поле на портале публичное и ограничено по размеру, а графику нужен только
+    признак «иголка нашлась».
+
+    Args:
+        run: схема прогона; `None` — истории прогона нет (строка поднята
+            из времён CSV), слать нечего.
+
+    Returns:
+        Список ступеней или `None` — тест лестницы не гнали. Пустой список
+        сюда возвращать нельзя: на портале он значит «померили и не вышло
+        ни одной точки», а это другое.
+    """
+    outcome = run.tests.get(CONTEXT_TEST_ID) if run is not None else None
+    points = (outcome.details or {}).get('curves') if outcome else None
+    if not points:
+        return None
+
+    return [
+        {
+            'target_tokens': point.get('target_tokens'),
+            'prompt_tokens': point.get('prompt_tokens'),
+            'ttft_s': point.get('ttft_s'),
+            'prefill_tps': point.get('prefill_tps'),
+            'decode_tps': point.get('decode_tps'),
+            'needle': [
+                {'depth': probe.get('depth'), 'found': bool(probe.get('found'))}
+                for probe in point.get('needle') or []
+            ],
+        }
+        for point in points
+        if point.get('prompt_tokens')
+    ]
 
 
 def extended_metrics_payload(results: Dict) -> Dict:
@@ -652,8 +699,14 @@ class PortalClient:
 
         return gpu_model_ids
 
-    def prepare_api_data(self, config: RunConfig, results: Dict) -> Dict:
-        """Подготавливает данные для отправки в API"""
+    def prepare_api_data(self, config: RunConfig, results: Dict,
+                         run: Optional["RunResult"] = None) -> Dict:
+        """Подготавливает данные для отправки в API
+
+        Схема прогона нужна ради лестницы длин: плоский словарь метрик держит
+        только две просадки, а сама кривая лежит в деталях теста. Без неё
+        payload остаётся прежним — старые строки истории схемы не имеют.
+        """
         # Получаем или создаем все необходимые ID
         model_id = self.get_or_create_model_id(config.model)
         inference_id = self.get_or_create_inference_id(config.inference)
@@ -681,6 +734,11 @@ class PortalClient:
         }
         payload.update(base_metrics_payload(results))
         payload.update(extended_metrics_payload(results))
+
+        curve = context_curve_payload(run)
+        if curve:
+            payload["context_curve"] = curve
+
         return payload
 
     def send_payload(self, payload: Dict) -> bool:
@@ -707,6 +765,7 @@ class PortalClient:
             logger.error("Не удалось подключиться к %s: %s", self.results_url, e.reason)
             return False
 
-    def post_results(self, config: RunConfig, results: Dict) -> bool:
+    def post_results(self, config: RunConfig, results: Dict,
+                     run: Optional["RunResult"] = None) -> bool:
         """Отправляет результаты POST-запросом на сервер"""
-        return self.send_payload(self.prepare_api_data(config, results))
+        return self.send_payload(self.prepare_api_data(config, results, run))

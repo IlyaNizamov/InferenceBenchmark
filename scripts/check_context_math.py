@@ -30,12 +30,16 @@ from core.context_scaling import (  # noqa: E402
     ContextScalingResult,
     ContextScalingTester,
     clip_ladder,
+    curves,
     estimate_point_seconds,
     extend_ladder,
     falloff_details,
     point_fits,
     segment_prefill_tps,
 )
+from core.registry import STATUS_FAILED, STATUS_OK, TestOutcome  # noqa: E402
+from runner.result import RunResult  # noqa: E402
+from storage.portal import EXTENDED_METRIC_FIELDS, context_curve_payload  # noqa: E402
 from core.engine_info import _positive_int, root_url  # noqa: E402
 from core.haystack import (  # noqa: E402
     NEEDLE,
@@ -442,6 +446,48 @@ assert _positive_int(0) is None and _positive_int(-1) is None
 assert _positive_int(True) is None, "bool не должен превращаться в контекст на токен"
 assert _positive_int(None) is None and _positive_int("много") is None
 ok("разбор числа отсекает ноль, отрицательные, bool и мусор")
+
+
+print("Лестница на портал")
+
+# Кривая уезжает на портал целиком: там из неё рисуется график «контекст —
+# скорость», и обе просадки становятся подписями к нему. До этого на портал
+# уходили только два множителя, по которым не видно, где скорость ломается
+ladder_run = RunResult(
+    run_id="ladder", started_at="", finished_at="",
+    tests={"context_scaling": TestOutcome(
+        status=STATUS_OK,
+        metrics={},
+        details={"curves": curves(result)},
+    )},
+)
+sent = context_curve_payload(ladder_run)
+assert sent is not None and len(sent) == len(result.points), sent
+assert [p["prompt_tokens"] for p in sent] == [p.prompt_tokens for p in result.points], sent
+assert set(sent[0]) == {"target_tokens", "prompt_tokens", "ttft_s", "prefill_tps",
+                        "decode_tps", "needle"}, sent[0]
+ok(f"на портал уходит {len(sent)} ступеней с длиной, скоростями и иголкой")
+
+# Ответы модели в пробах остаются в локальной истории: на портале поле
+# публичное и ограничено по размеру, а для графика нужен только признак
+assert all(set(probe) == {"depth", "found"} for probe in sent[0]["needle"]), sent[0]["needle"]
+ok("ответы модели и фактические глубины на портал не уезжают — только «нашлась»")
+
+assert context_curve_payload(None) is None, "прогона нет — слать нечего"
+assert context_curve_payload(RunResult(run_id="x", started_at="", finished_at="")) is None, \
+    "тест лестницы не гнали — поля в payload быть не должно"
+empty_ladder = RunResult(
+    run_id="empty", started_at="", finished_at="",
+    tests={"context_scaling": TestOutcome(status=STATUS_FAILED, metrics={},
+                                          details={"curves": []})},
+)
+assert context_curve_payload(empty_ladder) is None, \
+    "лестница без точек — это «не мерили», а не пустой список"
+ok("прогон без лестницы поля не добавляет: пусто и ноль точек — одно и то же")
+
+assert "context_curve" in EXTENDED_METRIC_FIELDS, \
+    "поле новое: старый портал ответит 400, и оно обязано отбрасываться вместе с блоком"
+ok("кривая входит в блок новых полей — портал без неё примет прежний payload")
 
 
 print()

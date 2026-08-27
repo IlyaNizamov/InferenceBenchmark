@@ -51,6 +51,7 @@ from storage.portal import (
     PortalError,
     base_metrics_payload,
     base_metrics_review,
+    context_curve_payload,
     extended_metrics_payload,
     portal_id_for,
     pull_references,
@@ -1983,6 +1984,12 @@ class MainWindow(QMainWindow):
             # вместо непомеренного замера правился бы в двух местах
             payload.update(base_metrics_payload(self.current_results))
             payload.update(extended_metrics_payload(self.current_results))
+
+            # Лестница длин лежит в деталях теста, а не в плоских метриках:
+            # портал рисует по ней график «контекст — скорость»
+            curve = context_curve_payload(self.current_run)
+            if curve:
+                payload["context_curve"] = curve
 
             logger.debug("Отправка результатов: %s", payload)
 
