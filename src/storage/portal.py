@@ -77,11 +77,36 @@ def _fields(mode: str) -> tuple:
 # и при отказе этот блок отбрасывается целиком
 EXTENDED_METRIC_FIELDS = (
     _fields(PORTAL_EXTENDED) + _fields(PORTAL_SPECIAL)
-    + ('methodology_version', 'measure_mode', 'context_curve')
+    + ('methodology_version', 'measure_mode', 'context_curve', 'prefill_curve')
 )
 
-# Тест лестницы длин: его детали и держат кривую по ступеням
+# Тесты, детали которых держат кривые по ступеням: длины контекста и префилл
 CONTEXT_TEST_ID = 'context_scaling'
+PREFILL_TEST_ID = 'prefill'
+
+
+def _steps(run: Optional["RunResult"], test_id: str, key: str) -> Optional[List]:
+    """
+    Ступени лестницы из деталей теста — или `None`, если теста не было
+
+    Пустой список приравнивается к отсутствию: на портале он значил бы
+    «померили и не вышло ни одной точки», а это другое.
+    """
+    outcome = run.tests.get(test_id) if run is not None else None
+    steps = (outcome.details or {}).get(key) if outcome else None
+    return steps or None
+
+
+def _field(point, name):
+    """
+    Поле ступени независимо от того, датакласс это или уже словарь
+
+    Свежий прогон держит точки датаклассами, поднятый из истории — словарями
+    после `jsonable`. Отправка работает и там, и там.
+    """
+    if isinstance(point, dict):
+        return point.get(name)
+    return getattr(point, name, None)
 
 
 def context_curve_payload(run: Optional["RunResult"]) -> Optional[List[Dict]]:
@@ -106,25 +131,67 @@ def context_curve_payload(run: Optional["RunResult"]) -> Optional[List[Dict]]:
         сюда возвращать нельзя: на портале он значит «померили и не вышло
         ни одной точки», а это другое.
     """
-    outcome = run.tests.get(CONTEXT_TEST_ID) if run is not None else None
-    points = (outcome.details or {}).get('curves') if outcome else None
+    points = _steps(run, CONTEXT_TEST_ID, 'curves')
     if not points:
         return None
 
     return [
         {
-            'target_tokens': point.get('target_tokens'),
-            'prompt_tokens': point.get('prompt_tokens'),
-            'ttft_s': point.get('ttft_s'),
-            'prefill_tps': point.get('prefill_tps'),
-            'decode_tps': point.get('decode_tps'),
+            'target_tokens': _field(point, 'target_tokens'),
+            'prompt_tokens': _field(point, 'prompt_tokens'),
+            'ttft_s': _field(point, 'ttft_s'),
+            'prefill_tps': _field(point, 'prefill_tps'),
+            'decode_tps': _field(point, 'decode_tps'),
             'needle': [
-                {'depth': probe.get('depth'), 'found': bool(probe.get('found'))}
-                for probe in point.get('needle') or []
+                {'depth': _field(probe, 'depth'),
+                 'found': bool(_field(probe, 'found'))}
+                for probe in _field(point, 'needle') or []
             ],
         }
         for point in points
-        if point.get('prompt_tokens')
+        if _field(point, 'prompt_tokens')
+    ]
+
+
+def prefill_curve_payload(run: Optional["RunResult"]) -> Optional[List[Dict]]:
+    """
+    Ступени лестницы префилла для портала: TTFT входа и скорость на отрезке
+
+    В метрику из этой лестницы идёт наклон прямой по всем точкам сразу
+    (`prefill_tps`), и он усредняет форму кривой: движок, читающий короткий
+    промпт вдвое быстрее длинного, показывает то же число, что и движок с
+    честной постоянной скоростью. Портал рисует по ступеням график
+    «длина промпта — TTFT», и разница становится видна.
+
+    Повторы серии уезжают целиком: по ним портал считает разброс точки, а
+    ограничение размера поля они не пробивают — их единицы на ступень. Номера
+    и время токенов, полученные от самого движка, остаются в истории: на
+    графике для них нет ни оси, ни колонки.
+
+    Кривая шлётся и с недостоверного замера. Сводное число там не публикуется,
+    а форма кривой как раз и показывает, чем замер плох.
+
+    Args:
+        run: схема прогона; `None` — истории прогона нет, слать нечего.
+
+    Returns:
+        Список ступеней или `None` — лестницу не гнали.
+    """
+    points = _steps(run, PREFILL_TEST_ID, 'points')
+    if not points:
+        return None
+
+    return [
+        {
+            'target_tokens': _field(point, 'target_tokens'),
+            'prompt_tokens': _field(point, 'prompt_tokens'),
+            'ttft': _field(point, 'ttft'),
+            'samples': list(_field(point, 'samples') or []),
+            'segment_tps': _field(point, 'segment_tps'),
+            'cached_tokens': _field(point, 'cached_tokens'),
+        }
+        for point in points
+        if _field(point, 'prompt_tokens') and _field(point, 'ttft') is not None
     ]
 
 
@@ -735,9 +802,10 @@ class PortalClient:
         payload.update(base_metrics_payload(results))
         payload.update(extended_metrics_payload(results))
 
-        curve = context_curve_payload(run)
-        if curve:
-            payload["context_curve"] = curve
+        for field, curve in (("context_curve", context_curve_payload(run)),
+                             ("prefill_curve", prefill_curve_payload(run))):
+            if curve:
+                payload[field] = curve
 
         return payload
 

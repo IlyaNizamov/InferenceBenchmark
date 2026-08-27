@@ -53,6 +53,7 @@ from storage.portal import (
     base_metrics_review,
     context_curve_payload,
     extended_metrics_payload,
+    prefill_curve_payload,
     portal_id_for,
     pull_references,
     push_references,
@@ -1985,11 +1986,15 @@ class MainWindow(QMainWindow):
             payload.update(base_metrics_payload(self.current_results))
             payload.update(extended_metrics_payload(self.current_results))
 
-            # Лестница длин лежит в деталях теста, а не в плоских метриках:
-            # портал рисует по ней график «контекст — скорость»
-            curve = context_curve_payload(self.current_run)
-            if curve:
-                payload["context_curve"] = curve
+            # Обе лестницы лежат в деталях своих тестов, а не в плоских
+            # метриках: портал рисует по ним графики «контекст — скорость»
+            # и «длина промпта — TTFT»
+            for field, curve in (
+                ("context_curve", context_curve_payload(self.current_run)),
+                ("prefill_curve", prefill_curve_payload(self.current_run)),
+            ):
+                if curve:
+                    payload[field] = curve
 
             logger.debug("Отправка результатов: %s", payload)
 
