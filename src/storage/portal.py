@@ -10,6 +10,7 @@
 
 import json
 import logging
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 from urllib.error import HTTPError, URLError
@@ -17,6 +18,7 @@ from urllib.request import Request, urlopen
 
 import requests
 
+from core.capacity import CapacityCurve
 from core.context import MODE_NETWORK, RunConfig
 from core.registry import (
     METHODOLOGY_VERSION,
@@ -27,6 +29,7 @@ from core.registry import (
     STATUS_FAILED,
     STATUS_SKIPPED,
     STATUS_UNRELIABLE,
+    TESTS_BY_ID,
     all_metrics,
 )
 from storage import references
@@ -77,8 +80,11 @@ def _fields(mode: str) -> tuple:
 # и при отказе этот блок отбрасывается целиком
 EXTENDED_METRIC_FIELDS = (
     _fields(PORTAL_EXTENDED) + _fields(PORTAL_SPECIAL)
-    + ('methodology_version', 'measure_mode', 'context_curve', 'prefill_curve')
+    + ('methodology_version', 'measure_mode', 'context_curve', 'prefill_curve', 'capacity_curve',
+       'environment', 'environment_mismatch')
 )
+CAPACITY_PORTAL_FIELDS = ("capacity_curve", *(metric.portal_field
+                          for metric in TESTS_BY_ID["concurrency"].metrics if metric.portal_field))
 
 # Тесты, детали которых держат кривые по ступеням: длины контекста и префилл
 CONTEXT_TEST_ID = 'context_scaling'
@@ -153,6 +159,11 @@ def context_curve_payload(run: Optional["RunResult"]) -> Optional[List[Dict]]:
     ]
 
 
+def capacity_curve_payload(run: Optional["RunResult"]) -> Optional[Dict]:
+    curve = CapacityCurve.from_run(run)
+    return curve.published() if curve and curve.steps else None
+
+
 def prefill_curve_payload(run: Optional["RunResult"]) -> Optional[List[Dict]]:
     """
     Ступени лестницы префилла для портала: TTFT входа и скорость на отрезке
@@ -195,6 +206,77 @@ def prefill_curve_payload(run: Optional["RunResult"]) -> Optional[List[Dict]]:
     ]
 
 
+# Поля снимка, по которым машину можно опознать: имя хоста и заводские номера
+# карт. Портал публичный — `GET /api/v1/benchmarks/<id>/` отдаёт `environment`
+# целиком и без токена, — а железо от этих полей не зависит: ширина линка PCIe,
+# температура и расход видеопамяти одинаковы что с серийником, что без. Список
+# срезаемого — часть протокола публикации, он закреплён самопроверкой
+PRIVATE_ENVIRONMENT_FIELDS = ("hostname", "uuid", "serial")
+
+# Заметки о настройке самого стенда (`core.hardware.SetupNote`): «нужна копия
+# core/umc.py в /usr/local/sbin и правило sudoers на …», «нужен modprobe
+# ee1004». Они адресованы владельцу машины, называют её пути и на витрине
+# бенчмарка читателю ни к чему — в отличие от фактов вида «тайминги ОЗУ
+# неизвестны: модуль работает на 3266 MT/s, а в SPD такого профиля нет»,
+# которые объясняют пустое поле и остаются
+LOCAL_ENVIRONMENT_FIELDS = ("setup_notes",)
+
+
+def _without_private(value):
+    """Копия снимка без полей, которым на портале не место, — на любой глубине
+
+    Карты лежат в трёх местах сразу (`gpus`, `gpus_after`, `hardware.gpus`), и
+    обходить их поимённо значило бы забыть четвёртое, когда клиент его заведёт.
+    """
+    if isinstance(value, dict):
+        return {key: _without_private(item) for key, item in value.items()
+                if key not in PRIVATE_ENVIRONMENT_FIELDS
+                and key not in LOCAL_ENVIRONMENT_FIELDS}
+    if isinstance(value, list):
+        return [_without_private(item) for item in value]
+    return value
+
+
+def environment_payload(run: Optional["RunResult"]) -> Optional[Dict]:
+    """
+    Снимок стенда для портала: железо, система и факты о движке
+
+    Портал показывает его разобранным — плата и BIOS, процессор, память
+    с таймингами и замером пропускной, карты с шириной линка PCIe и телеметрией
+    до и после нагрузки. Собирается всё это давно, а до портала не доезжало:
+    в теле POST снимка не было вовсе, и карточка прогона оставалась без единого
+    факта о железе. Строка стенда, набранная человеком в поле «описание», —
+    не замена: в ней ошибаются, и проверить её нечем.
+
+    Пустой снимок полем не становится. Замер по сети окружения сервера не видит
+    (`RunResult.environment` заполняется только на самом стенде), и `{}` на
+    портале читался бы как «сняли и получилось пусто».
+
+    Работает на копии: снимок остаётся в локальной истории целиком, включая
+    имя хоста и серийные номера — там они и нужны, чтобы отличить одну машину
+    от другой.
+    """
+    environment = getattr(run, "environment", None) if run is not None else None
+    if not environment:
+        return None
+    return _without_private(dict(environment))
+
+
+def environment_mismatch_payload(run: Optional["RunResult"]) -> Optional[List[str]]:
+    """
+    Расхождения окружения отдельным полем портала
+
+    «Движок поднялся с четырьмя слотами» или «контекст меньше заявленного»
+    меняет смысл всех чисел прогона, и портал показывает такие строки
+    предупреждением над карточкой, а не внутри снимка. Пустой список не
+    отправляется: у прогона это поле и так пустое, а отправленный он значил бы
+    «проверяли и ничего не нашли» ровно там, где проверки не было.
+    """
+    environment = getattr(run, "environment", None) if run is not None else None
+    mismatch = (environment or {}).get("environment_mismatch")
+    return list(mismatch) if mismatch else None
+
+
 def extended_metrics_payload(results: Dict) -> Dict:
     """Собирает новые метрики для отправки на портал, пропуская незапущенные тесты"""
     payload = {}
@@ -202,7 +284,7 @@ def extended_metrics_payload(results: Dict) -> Dict:
         if metric.portal_mode != PORTAL_EXTENDED:
             continue
         value = results.get(metric.key)
-        if value:
+        if value or (value == 0 and metric.portal_field in CAPACITY_PORTAL_FIELDS):
             digits = metric.portal_digits if metric.portal_digits is not None else metric.digits
             payload[metric.portal_field] = round(value, digits)
 
@@ -326,8 +408,12 @@ def base_metrics_review(results: Dict,
     return notes
 
 
+class PortalError(Exception):
+    """Портал недоступен или отказался принимать запись"""
+
+
 class ApiDataManager:
-    """Справочники портала и создание записей из настольного приложения"""
+    """Справочники портала, создание и обновление записей из приложения"""
 
     BASE_URL = BASE_API_URL
 
@@ -345,6 +431,7 @@ class ApiDataManager:
         self._token_provider = token_provider
         self._refresh_callback = refresh_callback
         self.models = []
+        self.base_models = []
         self.inference_types = []
         self.inference_versions = []
         self.gpu_models = []
@@ -365,16 +452,20 @@ class ApiDataManager:
             logger.error("Не удалось получить токен доступа: %s", e)
             return None
 
-    def _post_with_auth(self, url: str, data: Dict):
+    def _request_with_auth(self, method: str, url: str, data: Dict):
         """
-        POST с токеном и одним повтором после 401
+        Запрос с токеном и одним повтором после 401
 
         Повтор ровно один: обновлённый токен, который портал снова не принял,
         обновлять второй раз бессмысленно — получился бы круг на протухшем
         входе вместо честного отказа.
+
+        Метод параметром, а не двумя похожими функциями: создание записи
+        и её обновление отличаются только глаголом, а вот повтор после 401
+        разъехаться между ними не имеет права.
         """
-        response = requests.post(url, json=data,
-                                 headers=bearer_headers(self._access_token()))
+        response = requests.request(method, url, json=data,
+                                    headers=bearer_headers(self._access_token()))
         if response.status_code != 401 or not self._refresh_callback:
             return response
 
@@ -387,7 +478,12 @@ class ApiDataManager:
             return response
 
         logger.info("Портал ответил 401 — токен обновлён, повторяю запрос")
-        return requests.post(url, json=data, headers=bearer_headers(token))
+        return requests.request(method, url, json=data,
+                                headers=bearer_headers(token))
+
+    def _post_with_auth(self, url: str, data: Dict):
+        """POST с токеном: тот же запрос, что и всюду, глаголом создания"""
+        return self._request_with_auth("POST", url, data)
 
     def fetch_data(self):
         """
@@ -400,6 +496,7 @@ class ApiDataManager:
         """
         failed = []
         try:
+            self.base_models = self.fetch_endpoint("base-models/", failed)
             self.models = self.fetch_endpoint("model-names/", failed)
             self.inference_types = self.fetch_endpoint("inference-types/", failed)
             self.inference_versions = self.fetch_endpoint("inference-versions/", failed)
@@ -426,11 +523,38 @@ class ApiDataManager:
                 failed.append(endpoint)
             return []
 
+    def _capacity_list(self, endpoint: str, **params) -> List[Dict]:
+        """Публичный GET для калькулятора. Пустые данные и отказ показываются отдельно."""
+        try:
+            response = requests.get(f"{self.BASE_URL}{endpoint}", params=params, timeout=(5, 20))
+            response.raise_for_status()
+            rows = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise PortalError(f"Не удалось прочитать {endpoint} с портала: {exc}") from exc
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise PortalError("Портал вернул данные в неизвестном формате")
+        return rows
+
+    def capacity_models(self) -> List[Dict]:
+        return self._capacity_list("base-models/")
+
+    def capacity_results(self, base_model: int) -> List[Dict]:
+        rows = self._capacity_list("results/", base_model=int(base_model), include="capacity")
+        if rows and not any("capacity_curve" in row for row in rows):
+            raise PortalError("Эта версия портала ещё не предоставляет кривые нагрузки")
+        return rows
+
     def create_entry(self, endpoint: str, data: Dict) -> Optional[Dict]:
         """Создает новую запись в API"""
         url = self.BASE_URL + endpoint
         try:
             response = self._post_with_auth(url, data)
+            if response.status_code == 400:
+                # Причину отказа портал пишет в теле: без него в логе остаётся
+                # только «400 Bad Request», и какое поле не понравилось —
+                # не узнать (так терялось пустое описание стенда)
+                logger.error("Портал не принял запись в %s: %s",
+                             url, response.text[:500])
             response.raise_for_status()
             return response.json()
         except requests.RequestException as e:
@@ -455,9 +579,87 @@ class ApiDataManager:
             logger.error("Портал не вернул номер созданной записи: %s", created)
             return None
 
+    def update_entry(self, endpoint: str, portal_id: int,
+                     data: Dict) -> Optional[Dict]:
+        """
+        Обновляет уже созданную запись портала (`PATCH endpoint/{id}/`)
 
-class PortalError(Exception):
-    """Портал недоступен или отказался принимать справочник"""
+        Отказы здесь разные по смыслу, и молча возвращать `None` на все —
+        значит соврать человеку про причину:
+
+        - 401 и 403 — портал не дал править запись. Своя она или чужая,
+          решает он сам, и обойти это приложением нельзя;
+        - 404 — записи с таким номером на портале нет. Её удалили там руками,
+          и обновлять нечего: прогон надо отправлять заново, новой строкой;
+        - 405 — эндпоинта правки у портала нет вовсе (старая версия API);
+        - 400 — портал не принял тело. Это единственный отказ, который лечится
+          повтором с урезанным набором полей, поэтому он и отдаётся `None`,
+          как у создания записи.
+
+        Returns:
+            обновлённая запись целиком или None, если тело не принято
+
+        Raises:
+            PortalError: обновление невозможно, и повтор ничего не изменит
+        """
+        url = f"{self.BASE_URL}{endpoint}{int(portal_id)}/"
+        try:
+            response = self._request_with_auth("PATCH", url, data)
+        except requests.RequestException as e:
+            raise PortalError(f"Портал недоступен: {e}") from e
+
+        if response.status_code in (401, 403):
+            raise PortalError(
+                f"Портал не разрешил править запись №{portal_id}. Обновлять "
+                "результат может только его владелец на сайте — войдите тем же "
+                "аккаунтом, которым он отправлялся."
+            )
+        if response.status_code == 404:
+            raise PortalError(
+                f"Записи №{portal_id} на портале нет — её удалили там. "
+                "Обновлять нечего: прогон можно отправить заново, новой строкой."
+            )
+        if response.status_code == 405:
+            raise PortalError(
+                "Портал не умеет обновлять результаты: правка записи у его API "
+                "не предусмотрена. Обновление станет возможным после "
+                "обновления сайта."
+            )
+        if response.status_code == 400:
+            logger.error("Портал не принял тело обновления записи %s: %s",
+                         portal_id, response.text[:500])
+            return None
+
+        try:
+            response.raise_for_status()
+        except requests.RequestException as e:
+            raise PortalError(f"Портал отказал в обновлении записи: {e}") from e
+
+        try:
+            return response.json()
+        except ValueError:
+            # Обновление состоялось, но ответ не разобрать. Считать это отказом
+            # нельзя: повтор завёл бы на портале вторую строку
+            logger.warning("Портал ответил на обновление не-JSON — считаю "
+                           "запись обновлённой")
+            return {"id": int(portal_id)}
+
+    def update_id(self, endpoint: str, portal_id: int, data: Dict) -> Optional[int]:
+        """
+        Обновляет запись и возвращает её номер на портале
+
+        Номер тот же, что и был: смысл обновления в том, чтобы он не менялся.
+        Возвращается он всё равно из ответа — если портал однажды заведёт
+        правку с переносом записи, врать про номер мы не станем.
+        """
+        updated = self.update_entry(endpoint, portal_id, data)
+        if not isinstance(updated, dict):
+            return None
+        try:
+            return int(updated['id'])
+        except (KeyError, TypeError, ValueError):
+            logger.error("Портал не вернул номер обновлённой записи: %s", updated)
+            return int(portal_id)
 
 
 # --- Справочники: локальная база и портал -------------------------------------
@@ -472,6 +674,7 @@ class PortalError(Exception):
 # Эндпоинт портала и ключ в наборе справочников для каждого вида записи
 _REF_ENDPOINTS = {
     references.KIND_INFERENCE: ("inference-types/", "inference_types"),
+    references.KIND_BASE_MODEL: ("base-models/", "base_models"),
     references.KIND_MODEL: ("model-names/", "models"),
     references.KIND_GPU: ("gpu-models/", "gpu_models"),
     references.KIND_VERSION: ("inference-versions/", "inference_versions"),
@@ -491,6 +694,7 @@ def pull_references(manager: ApiDataManager, path=None) -> Dict[str, int]:
 
     payload = {
         'models': manager.models,
+        'base_models': manager.base_models,
         'inference_types': manager.inference_types,
         'inference_versions': manager.inference_versions,
         'gpu_models': manager.gpu_models,
@@ -502,9 +706,10 @@ def push_references(manager: ApiDataManager, path=None) -> Dict[str, object]:
     """
     Отправляет на портал локальные записи, которых там ещё нет
 
-    Порядок обязателен: версия инференса ссылается на движок номером портала,
-    поэтому движки уезжают первыми. Версию движка, который сам не доехал,
-    отправлять некуда — она остаётся ждать следующего раза.
+    Порядок обязателен дважды. Версия инференса ссылается на движок номером
+    портала, поэтому движки уезжают первыми: версию движка, который сам
+    не доехал, отправлять некуда — она остаётся ждать следующего раза. Сборка
+    модели так же ссылается на базовую, и базовые уезжают раньше сборок.
 
     Возвращает сводку для окна: сколько создано, сколько не удалось и что
     именно отказало.
@@ -514,9 +719,10 @@ def push_references(manager: ApiDataManager, path=None) -> Dict[str, object]:
 
     pending = references.pending(path=path)
 
-    # Движки, модели и карты независимы друг от друга, версии идут последними
-    for kind in (references.KIND_INFERENCE, references.KIND_MODEL,
-                 references.KIND_GPU, references.KIND_VERSION):
+    # Базовые модели идут раньше сборок, движки — раньше своих версий
+    for kind in (references.KIND_INFERENCE, references.KIND_BASE_MODEL,
+                 references.KIND_MODEL, references.KIND_GPU,
+                 references.KIND_VERSION):
         endpoint, bucket = _REF_ENDPOINTS[kind]
         for entry in pending.get(bucket) or []:
             if kind == references.KIND_VERSION:
@@ -529,6 +735,9 @@ def push_references(manager: ApiDataManager, path=None) -> Dict[str, object]:
                     continue
                 data = {'inference': owner, 'version': entry.get('version')}
                 title = f"версия «{entry.get('version')}»"
+            elif kind == references.KIND_MODEL:
+                data = _model_payload(entry, path=path)
+                title = f"«{entry.get('name')}»"
             else:
                 data = {'name': entry.get('name')}
                 title = f"«{entry.get('name')}»"
@@ -550,6 +759,42 @@ def _portal_inference_id(version: Dict, path=None) -> Optional[int]:
         if inference['id'] == version.get('inference'):
             return inference.get('portal_id')
     return None
+
+
+def _portal_base_model_id(model: Dict, path=None) -> Optional[int]:
+    """
+    Номер портала у базовой модели этой сборки
+
+    Читается из базы заново, а не берётся из записи: базовая могла уехать
+    на портал минуту назад, в том же проходе выгрузки, — и в записи, снятой
+    до его начала, её номера ещё нет.
+    """
+    local_id = model.get('base_model_id')
+    if not local_id:
+        return None
+    for base in references.base_models(path=path):
+        if base['id'] == local_id:
+            return base.get('portal_id')
+    return None
+
+
+def _model_payload(model: Dict, path=None) -> Dict:
+    """
+    Тело сборки для портала: название и номер базовой модели
+
+    Базовая уезжает только своим портальным номером. Локальный туда попасть
+    не должен: нумерация там чужая, и подставленный местный номер привязал бы
+    сборку к чужим весам — а заметить это было бы некому.
+
+    Базовой нет или она сама ещё не на портале — поле не отправляется вовсе.
+    Портал такую сборку заведёт без базовой и дозаполнит её при следующей
+    выгрузке: пустое поле он заполняет, заполненное не трогает.
+    """
+    data = {'name': model.get('name')}
+    base_portal_id = _portal_base_model_id(model, path=path)
+    if base_portal_id:
+        data['base_model'] = int(base_portal_id)
+    return data
 
 
 def portal_id_for(kind: str, local_id: int, manager: ApiDataManager,
@@ -574,6 +819,14 @@ def portal_id_for(kind: str, local_id: int, manager: ApiDataManager,
         if not owner:
             return None
         data = {'inference': owner, 'version': entry.get('version')}
+    elif kind == references.KIND_MODEL:
+        # Базовая модель заводится на портале раньше своей сборки: иначе сборка
+        # уедет туда без неё, а исправить это можно будет только повторной
+        # выгрузкой справочников — портал чужие записи править не даёт
+        if entry.get('base_model_id') and not entry.get('base_model_portal_id'):
+            portal_id_for(references.KIND_BASE_MODEL, entry['base_model_id'],
+                          manager, path=path)
+        data = _model_payload(entry, path=path)
     else:
         data = {'name': entry.get('name')}
 
@@ -759,10 +1012,9 @@ class PortalClient:
                 if new_gpu_id:
                     logger.info("Создана новая модель GPU: %s (ID: %d)", gpu_model, new_gpu_id)
                     gpu_model_ids.append(new_gpu_id)
+                    gpu_list.append({"name": gpu_model, "id": new_gpu_id})
                 else:
-                    logger.error("Не удалось создать модель GPU: %s", gpu_model)
-                    # Вместо исключения, добавляем заглушку
-                    gpu_model_ids.append(1)  # используем ID 1 как fallback
+                    raise PortalError(f"Не удалось определить модель GPU на портале: {gpu_model}")
 
         return gpu_model_ids
 
@@ -785,27 +1037,32 @@ class PortalClient:
             [gpu.strip() for gpu in config.gpu_models if gpu.strip()]
         )
 
-        # Возвращаем ID первой GPU модели, как того требует API
-        first_gpu_id = gpu_model_ids[0] if gpu_model_ids else 1
-
         payload = {
             "description": config.description[:255],  # ограничение API
             "model_name": model_id,
             "inference": inference_id,
             "inference_version": inference_version_id,
             "launch_params": config.launch,
-            "gpu_count": config.gpu_count,
+            "gpu_configs": [{"gpu_model": gpu, "count": count}
+                            for gpu, count in Counter(gpu_model_ids).items()],
             "parallel_count": config.parallel,
-            "gpu_model": first_gpu_id,  # API принимает только один ID GPU
             "is_docker": config.is_docker,
         }
         payload.update(base_metrics_payload(results))
         payload.update(extended_metrics_payload(results))
 
         for field, curve in (("context_curve", context_curve_payload(run)),
-                             ("prefill_curve", prefill_curve_payload(run))):
+                             ("prefill_curve", prefill_curve_payload(run)),
+                             ("capacity_curve", capacity_curve_payload(run))):
             if curve:
                 payload[field] = curve
+
+        # Снимок стенда: железо, система и факты о движке. Без него карточка
+        # прогона на портале знает о машине только строку описания
+        for field, value in (("environment", environment_payload(run)),
+                             ("environment_mismatch", environment_mismatch_payload(run))):
+            if value:
+                payload[field] = value
 
         return payload
 

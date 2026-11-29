@@ -14,6 +14,7 @@ from typing import Callable, Dict, Optional
 
 from core.context import RunConfig, RunContext
 from core.environment import apply_facts, engine_alive, engine_facts
+from core.launch_flags import parse_launch
 from core.registry import (
     METHODOLOGY_VERSION,
     STATUS_FAILED,
@@ -298,9 +299,33 @@ def run_benchmark(config: RunConfig,
         # не гадали, куда он подевался у прогонов без фактов
         "quantization": getattr(config, "quantization", "") or "",
     }
+    # Разобранная строка запуска: слоты, тип KV-кэша, спекуляция, карт
+    # в реплике. Часть этого движок не сообщает ни по одному эндпоинту,
+    # а без них прогоны с разной настройкой выглядят сравнимыми
+    launch = parse_launch(config.launch)
+    if not launch.empty:
+        target["launch_facts"] = launch.to_dict()
     # Факт главнее ручного ввода: в поле формы ошибаются, движок о себе
     # не врёт. Чего движок не сказал — остаётся ручным и помечено «user»
     environment = dict(environment or {})
+    info = context.cached_engine_info
+    recorded_kv = environment.get("engine_kv_cache") or {}
+    assumed_ollama_dtype = not recorded_kv.get("dtype") and str(recorded_kv.get("source", "")).startswith("/api/show")
+    if info and info.kv_cache and (not recorded_kv or (assumed_ollama_dtype and info.kv_cache.dtype)):
+        environment["engine_kv_cache"] = info.kv_cache.to_dict()
+    if info and info.spec_decode and not environment.get("engine_spec_decode"):
+        environment["engine_spec_decode"] = {"enabled": True, "draft_length": info.spec_decode.draft_length,
+                                             "source": "/metrics → vllm:spec_decode_*"}
+    if launch.kv_cache_dtype and not environment.get("engine_kv_cache"):
+        environment["engine_kv_cache"] = {"dtype": launch.kv_cache_dtype, "source": "строка запуска"}
+    if launch.speculative and not environment.get("engine_spec_decode"):
+        environment["engine_spec_decode"] = {"enabled": True, "method": launch.speculative_method,
+                                             "draft_length": launch.speculative_tokens, "source": "строка запуска"}
+    kv = environment.get("engine_kv_cache") or {}
+    if (launch.kv_cache_dtype and kv.get("dtype") and kv["dtype"] != launch.kv_cache_dtype
+            and kv["dtype"] != "auto" and launch.kv_cache_dtype != "auto"):
+        environment.setdefault("environment_mismatch", []).append(
+            f"Тип KV в строке запуска {launch.kv_cache_dtype}, движок сообщил {kv['dtype']}")
     target = apply_facts(target, engine_facts(environment))
 
     # Те же два поля кладутся в конфиг: история сохраняется из него, а не

@@ -1,6 +1,6 @@
 [project]
 name = "inferencebenchmark"
-version = "0.4.0"
+version = "0.5.0"
 description = "Бенчмарк производительности LLM на движках инференса: пропускная способность, латентность и кэш префикса"
 authors = [
     {name = "Ilya Nizamov",email = "pr.nizamov@mail.ru"}
@@ -10,10 +10,16 @@ license = {text = "Unlicense"}
 keywords = ["llm", "benchmark", "vllm", "ollama", "llama.cpp", "inference", "ttft"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "httpx (>=0.28.1,<1.0.0)",
     "langchain-ollama (>=1.0.1,<2.0.0)",
     "langchain-openai (>=1.1.8,<2.0.0)",
     "pyqt6 (>=6.10.2,<7.0.0)",
     "requests (>=2.32.5,<3.0.0)"
+]
+
+[project.optional-dependencies]
+router-onnx = [
+    "frida-decisions[onnx] @ https://github.com/ai-forever/FRIDA/archive/refs/tags/v0.3.0.zip",
 ]
 
 [project.urls]
@@ -21,6 +27,20 @@ Homepage = "https://github.com/IlyaNizamov/InferenceBenchmark"
 Repository = "https://github.com/IlyaNizamov/InferenceBenchmark"
 Changelog = "https://github.com/IlyaNizamov/InferenceBenchmark/blob/main/CHANGELOG.md"
 Results = "https://nizamov.school/benchmarks"
+
+# Сборка exe и живая проверка перебора: в само приложение не входят.
+# PyYAML нужен scripts/check_sweep_live.py, сервис берёт его из PEP 723.
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.18.0",
+    "pyyaml>=6.0.3",
+]
+
+# Это приложение, а не библиотека: пакета inferencebenchmark нет, код
+# запускается из src/. Без этого uv sync пытается собрать проект через
+# poetry-core и падает на «No file/folder found for package».
+[tool.uv]
+package = false
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]

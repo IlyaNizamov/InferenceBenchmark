@@ -51,6 +51,12 @@ SPEEDS = {
 # в прямую через ноль, а разностная методика проверяет как раз свободный член
 OVERHEAD_S = 0.02
 
+# Цена батча: каждый соседний запрос в работе удлиняет шаг генерации на 15%.
+# Так ведёт себя настоящий движок, упёршийся в вычисления: суммарная скорость
+# растёт медленнее числа запросов, а скорость каждого падает. Без этого
+# лестница параллельности на заглушке была бы прямой без полки
+BATCH_COST = 0.15
+
 # Строки поломок из таблицы плана. Ключ — значение флага `--break`
 BREAKAGE = {
     "oom": "ggml_backend_cuda_buffer_type_alloc_buffer: cudaMalloc failed: out of memory",
@@ -90,6 +96,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     # упадёт с OOM не по своей вине
     parser.add_argument("--ignore-signals", action="store_true")
     parser.add_argument("--build", default="b10446")
+    # Изобразить vLLM: слотов в `/props` нет (там 404), зато `/metrics` отдаёт
+    # очередь, справку о KV-кэше и счётчики спекуляции — ровно так ведёт себя
+    # живой vLLM на 10.10.1.32. Нужно, чтобы лестница параллельности узнавала
+    # слоты по очереди движка без GPU-сервера
+    parser.add_argument("--vllm-metrics", action="store_true")
     known, unknown = parser.parse_known_args(argv)
     if unknown:
         log(f"main: незнакомые аргументы пропущены: {' '.join(unknown)}")
@@ -110,6 +121,15 @@ class State:
         self.gen_tps = speeds["gen_tps"]
         self.task = 0
         self._lock = threading.Lock()
+        # Слоты: в работе не больше `--parallel` запросов, остальные ждут
+        # в очереди, как у llama-server. Счётчик активных задаёт цену шага
+        self.slot_gate = threading.BoundedSemaphore(self.slots)
+        self.active = 0
+        self.waiting = 0
+
+    def step_s(self) -> float:
+        """Время одного шага генерации при текущем числе запросов в работе"""
+        return (1.0 + BATCH_COST * max(0, self.active - 1)) / self.gen_tps
 
     def next_task(self) -> int:
         """Номер задачи: он печатается в строках лога, как у llama-server"""
@@ -163,7 +183,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802 — имя задано BaseHTTPRequestHandler
         path = self.path.split("?", 1)[0]
         state = self.state
-        if path == "/props":
+        if path == "/props" and state.args.vllm_metrics:
+            self._json({"detail": "Not Found"}, status=404)
+        elif path == "/props":
             self._json({
                 "model_alias": state.args.model,
                 "model_path": state.args.model,
@@ -179,11 +201,41 @@ class Handler(BaseHTTPRequestHandler):
             }]})
         elif path == "/health":
             self._json({"status": "ok"})
+        elif path == "/metrics" and state.args.vllm_metrics:
+            self._plain(self._vllm_metrics())
         elif path == "/metrics":
             # Проверенная сборка отдаёт здесь 501, и тесты обязаны это переживать
             self._json({"error": "metrics disabled"}, status=501)
         else:
             self._json({"error": "not found"}, status=404)
+
+    def _vllm_metrics(self) -> str:
+        """Метрики в формате vLLM — только те строки, что читает бенчмарк"""
+        state = self.state
+        labels = f'engine="0",model_name="{state.args.model}"'
+        return "\n".join([
+            "# HELP vllm:num_requests_running Number of requests in model execution batches.",
+            "# TYPE vllm:num_requests_running gauge",
+            f"vllm:num_requests_running{{{labels}}} {float(state.active)}",
+            f"vllm:num_requests_waiting{{{labels}}} {float(state.waiting)}",
+            ('vllm:cache_config_info{block_size="16",cache_dtype="fp8",'
+             'enable_prefix_caching="True",engine="0",'
+             f'kv_cache_max_concurrency="{state.slots * 0.75}",'
+             f'kv_cache_size_tokens="{state.ctx_per_slot * state.slots}"}} 1.0'),
+            f"vllm:spec_decode_num_drafts_total{{{labels}}} 0.0",
+            f"vllm:spec_decode_num_draft_tokens_total{{{labels}}} 0.0",
+            f"vllm:spec_decode_num_accepted_tokens_total{{{labels}}} 0.0",
+            "",
+        ])
+
+    def _plain(self, body: str):
+        """Ответ текстом Prometheus"""
+        data = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_POST(self):  # noqa: N802
         path = self.path.split("?", 1)[0]
@@ -200,6 +252,22 @@ class Handler(BaseHTTPRequestHandler):
 
         state = self.state
         task = state.next_task()
+
+        with state._lock:
+            state.waiting += 1
+        with state.slot_gate:
+            with state._lock:
+                state.waiting -= 1
+                state.active += 1
+            try:
+                self._process(task, body)
+            finally:
+                with state._lock:
+                    state.active -= 1
+
+    def _process(self, task: int, body):
+        """Запрос, получивший слот: префилл, затем генерация"""
+        state = self.state
         prompt_tokens = tokens_of(body.get("messages"))
         max_tokens = int(body.get("max_tokens") or 64)
 
@@ -292,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
                 "choices": [{"index": 0, "delta": {"content": f"токен{index} "}}],
             }
             self._send_event(chunk)
-            time.sleep(1.0 / self.state.gen_tps)
+            time.sleep(self.state.step_s())
         decode_s = time.perf_counter() - started
 
         self._send_event({

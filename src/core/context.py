@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Callable, Dict, List, Optional
 
 from core.engine_info import EngineInfo, read_engine_info
+from core.launch_flags import parse_launch
 from core.latency import LatencyTester
 from core.sampling import SamplingProfile
 from core.throughput import ThroughputTester
@@ -172,6 +173,10 @@ class RunContext:
         return self._latency
 
     @property
+    def cached_engine_info(self):
+        return self._engine_info
+
+    @property
     def engine_info(self) -> EngineInfo:
         """
         Что движок рассказал о себе: пока это только потолок контекста
@@ -180,8 +185,10 @@ class RunContext:
         но ходить за одним и тем же числом из каждого теста незачем.
         """
         if self._engine_info is None:
+            dtype = parse_launch(self.config.launch).kv_cache_dtype
             self._engine_info = read_engine_info(
                 self.config.base_url, self.config.api_key, self.config.model,
+                **({"kv_dtype": dtype} if dtype else {}),
             )
         return self._engine_info
 

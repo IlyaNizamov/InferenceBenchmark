@@ -38,6 +38,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from core.context import MODE_NETWORK, RunConfig
 from core.registry import METHODOLOGY_VERSION, all_metrics, empty_metrics
 from runner.result import RunResult
+from storage.base_models import base_key, guess_base_model, is_confident, pick_display
 from storage.csv_store import (
     CSV_HEADER,
     INFERENCE_VERSION_COLUMN,
@@ -56,8 +57,11 @@ DB_FILE = get_app_path() / "benchmark.db"
 # добавление колонки версию не двигает — оно проходит дописыванием.
 # Версия 2: `mem_copy_gbps` стал считаться по полному трафику контроллера
 # (2 × размер буфера), как считают AIDA и STREAM, — накопленные значения
-# домножаются на два при первом открытии базы новой версией
-SCHEMA_VERSION = 2
+# домножаются на два при первом открытии базы новой версией.
+# Версия 3: у моделей появилась базовая (`ref_models.base_model_id`), и
+# накопленным записям она проставляется разбором имени — колонка дописалась бы
+# и сама, а вот заполнение её содержимым правит уже накопленное
+SCHEMA_VERSION = 3
 
 
 # --- Схема -------------------------------------------------------------------
@@ -103,9 +107,10 @@ RUNS_COLUMNS: List[Tuple[str, str]] = [
     ("determinism_notes", "TEXT"),
     ("environment_mismatch", "TEXT"),
     ("errors", "TEXT"),
-    # Состояние отправки на портал. Обновлять запись на портале сегодня нечем
-    # (эндпоинта `/results/{id}/` там нет), но помнить номер и хэш
-    # отправленного обязательно: без них повторная отправка молча плодит дубли
+    # Состояние отправки на портал. Номер записи там — единственное, чем
+    # обновление отличается от второй отправки: по нему уходит `PATCH`,
+    # без него — `POST`, то есть дубль. Хэш отвечает на другой вопрос —
+    # изменилось ли с той отправки хоть что-то, есть ли смысл обновлять
     ("portal_id", "INTEGER"),
     ("portal_sent_at", "TEXT"),
     ("portal_hash", "TEXT"),
@@ -237,6 +242,15 @@ REF_NAMED_COLUMNS: List[Tuple[str, str]] = [
     ("created_at", "TEXT"),
 ]
 
+# Модель справочника — сборка базовой модели: «unsloth/Qwen3.8-27B-NVFP4»
+# построена из весов «Qwen3.8-27B». Ссылка пустая, пока человек не сказал,
+# из каких именно: движок сообщает имя сборки и про базовую модель не знает.
+# Удаление базовой ссылку обнуляет, а сборку оставляет — на неё ссылаются прогоны
+REF_MODEL_COLUMNS: List[Tuple[str, str]] = REF_NAMED_COLUMNS + [
+    ("base_model_id",
+     "INTEGER REFERENCES ref_base_models(id) ON DELETE SET NULL"),
+]
+
 REF_VERSION_COLUMNS: List[Tuple[str, str]] = [
     ("inference_id",
      "INTEGER NOT NULL REFERENCES ref_inferences(id) ON DELETE CASCADE"),
@@ -245,8 +259,11 @@ REF_VERSION_COLUMNS: List[Tuple[str, str]] = [
     ("created_at", "TEXT"),
 ]
 
-# Справочники с одним названием — три штуки на одну схему
-REF_NAMED_TABLES = ("ref_inferences", "ref_models", "ref_gpu_models")
+# Справочники с одним названием и без ссылок — три штуки на одну схему.
+# Порядок здесь больше не свободен: `ref_base_models` обязана создаваться
+# раньше `ref_models`, которая на неё ссылается, — поэтому `ref_models`
+# из этого списка и вынесена
+REF_NAMED_TABLES = ("ref_inferences", "ref_base_models", "ref_gpu_models")
 
 
 TEST_COLUMNS: List[Tuple[str, str]] = [
@@ -437,6 +454,48 @@ def _migrate_copy_bandwidth(conn: sqlite3.Connection):
                     cursor.rowcount)
 
 
+def _migrate_base_models(conn: sqlite3.Connection):
+    """
+    Проставляет базовую модель у записей, заведённых до её появления
+
+    Заполняется только уверенно угаданное — то, где в имени остался размер
+    модели. «Qwen3.8-Flash-Next» может быть и базовой моделью, и сборкой;
+    решить это может человек, и до его решения поле остаётся пустым. Ошибка
+    здесь не выглядит ошибкой нигде в интерфейсе: сборка, приписанная не к тем
+    весам, просто показывает верные числа под чужим именем.
+    """
+    # Импорт внутри функции: `references` импортирует этот модуль, и встречный
+    # импорт наверху файла закольцевал бы их
+    from storage.references import ensure_base_model_row
+
+    rows = conn.execute(
+        "SELECT id, name FROM ref_models WHERE base_model_id IS NULL").fetchall()
+
+    # Сначала собираются все написания, и только потом выбирается одно на
+    # базовую модель: иначе в справочник уедет то имя, которое просто оказалось
+    # первым по алфавиту, — а Ollama пишет имена строчными
+    spellings: Dict[str, List[str]] = {}
+    for row in rows:
+        base = guess_base_model(row["name"])
+        if base and is_confident(base):
+            spellings.setdefault(base_key(base), []).append(base)
+
+    known = {key: ensure_base_model_row(conn, pick_display(names))["id"]
+             for key, names in spellings.items()}
+
+    filled = 0
+    for row in rows:
+        base = guess_base_model(row["name"])
+        if base and is_confident(base):
+            conn.execute("UPDATE ref_models SET base_model_id = ? WHERE id = ?",
+                         (known[base_key(base)], row["id"]))
+            filled += 1
+
+    if filled:
+        logger.info("Базовая модель проставлена у %d сборки(ок) из %d; "
+                    "остальные ждут решения человека", filled, len(rows))
+
+
 def init(conn: sqlite3.Connection):
     """Создаёт схему и дотягивает её до текущего состава метрик"""
     # Версия читается до всего остального: по ней решается, нужна ли правка
@@ -455,9 +514,18 @@ def init(conn: sqlite3.Connection):
             MODULE_COLUMNS)
     _create(conn, "test_status", "id INTEGER PRIMARY KEY AUTOINCREMENT",
             TEST_COLUMNS)
+    _create(conn, "decision_runs", "id INTEGER PRIMARY KEY AUTOINCREMENT", [
+        ("run_id", "TEXT NOT NULL UNIQUE"),
+        ("summary_json", "TEXT NOT NULL"),
+        ("report_json", "TEXT NOT NULL"),
+    ])
     for table in REF_NAMED_TABLES:
         _create(conn, table, "id INTEGER PRIMARY KEY AUTOINCREMENT",
                 REF_NAMED_COLUMNS)
+    # Модели — после `ref_base_models` из списка выше: таблица со ссылкой
+    # не создаётся раньше той, на которую ссылается
+    _create(conn, "ref_models", "id INTEGER PRIMARY KEY AUTOINCREMENT",
+            REF_MODEL_COLUMNS)
     _create(conn, "ref_inference_versions", "id INTEGER PRIMARY KEY AUTOINCREMENT",
             REF_VERSION_COLUMNS)
 
@@ -470,6 +538,7 @@ def init(conn: sqlite3.Connection):
     added += _ensure_columns(conn, "test_status", TEST_COLUMNS)
     for table in REF_NAMED_TABLES:
         added += _ensure_columns(conn, table, REF_NAMED_COLUMNS)
+    added += _ensure_columns(conn, "ref_models", REF_MODEL_COLUMNS)
     added += _ensure_columns(conn, "ref_inference_versions", REF_VERSION_COLUMNS)
     if added:
         logger.info("В базу дописаны колонки: %s", ", ".join(added))
@@ -484,6 +553,8 @@ def init(conn: sqlite3.Connection):
                  "ON ref_inference_versions(inference_id, version)")
     if was < 2:
         _migrate_copy_bandwidth(conn)
+    if was < 3:
+        _migrate_base_models(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
 
@@ -653,8 +724,13 @@ def _hardware_values(environment: Dict) -> Dict[str, object]:
         "engine_version": environment.get("engine_version") or "",
         "engine_context_limit": environment.get("engine_context_limit"),
         "engine_slots": environment.get("engine_slots"),
+        # Заметки о настройке стенда идут сюда наравне с фактами: на портал
+        # они не едут (`portal.LOCAL_ENVIRONMENT_FIELDS`), а адресованы как раз
+        # владельцу этой машины — терять их в локальной истории незачем
         "notes": "\n".join(
-            list(environment.get("notes") or []) + list(hardware.get("notes") or [])
+            list(environment.get("notes") or [])
+            + list(hardware.get("notes") or [])
+            + list(hardware.get("setup_notes") or [])
         ),
     }
 
@@ -690,6 +766,61 @@ def _gpu_values(card: Dict, run_pk: int) -> Dict[str, object]:
     }
 
 
+def _write_children(conn: sqlite3.Connection, run_pk: int, results: Dict,
+                    run: Optional[RunResult]):
+    """
+    Метрики, железо, карты, модули памяти и статусы тестов одного прогона
+
+    Вынесено из `save_run` не ради краткости: те же строки пишет `update_run`,
+    и разойдись эти два места — перезаписанный прогон отличался бы от заново
+    сохранённого составом того, что о нём известно.
+    """
+    metrics = _metric_values(results)
+    metrics["run_pk"] = run_pk
+    _insert(conn, "metrics", metrics)
+
+    environment = (run.environment if run else {}) or {}
+    hardware = _hardware_values(environment)
+    hardware["run_pk"] = run_pk
+    _insert(conn, "hardware", hardware)
+
+    for card in ((environment.get("hardware") or {}).get("gpus") or []):
+        _insert(conn, "hardware_gpus", _gpu_values(card, run_pk))
+
+    memory = ((environment.get("hardware") or {}).get("memory") or {})
+    for module in (memory.get("modules") or []):
+        timings = module.get("timings") or {}
+        _insert(conn, "memory_modules", {
+            "run_pk": run_pk,
+            "locator": module.get("locator") or "",
+            "size_mb": module.get("size_mb"),
+            "kind": module.get("kind") or "",
+            "speed_mts": module.get("speed_mts"),
+            "configured_mts": module.get("configured_mts"),
+            "manufacturer": module.get("manufacturer") or "",
+            "part_number": module.get("part_number") or "",
+            "rank": module.get("rank"),
+            "timings": timings.get("title") or "",
+            "timings_source": timings.get("source") or "",
+            "spd_speed_mts": timings.get("speed_mts"),
+            "cl": timings.get("cl"),
+            "trcd": timings.get("trcd"),
+            "trp": timings.get("trp"),
+            "tras": timings.get("tras"),
+            "voltage_v": timings.get("voltage_v"),
+        })
+
+    if run is not None:
+        for test_id, outcome in run.tests.items():
+            _insert(conn, "test_status", {
+                "run_pk": run_pk,
+                "test_id": test_id,
+                "status": outcome.status,
+                "reason": outcome.reason,
+                "error": outcome.error,
+            })
+
+
 def save_run(config: RunConfig, results: Dict, run: Optional[RunResult] = None,
              path: Optional[Path] = None, timestamp: Optional[str] = None) -> int:
     """
@@ -712,53 +843,64 @@ def save_run(config: RunConfig, results: Dict, run: Optional[RunResult] = None,
     """
     with session(path) as conn:
         run_pk = _insert(conn, "runs", _run_values(config, results, run, timestamp))
-
-        metrics = _metric_values(results)
-        metrics["run_pk"] = run_pk
-        _insert(conn, "metrics", metrics)
-
-        environment = (run.environment if run else {}) or {}
-        hardware = _hardware_values(environment)
-        hardware["run_pk"] = run_pk
-        _insert(conn, "hardware", hardware)
-
-        for card in ((environment.get("hardware") or {}).get("gpus") or []):
-            _insert(conn, "hardware_gpus", _gpu_values(card, run_pk))
-
-        memory = ((environment.get("hardware") or {}).get("memory") or {})
-        for module in (memory.get("modules") or []):
-            timings = module.get("timings") or {}
-            _insert(conn, "memory_modules", {
-                "run_pk": run_pk,
-                "locator": module.get("locator") or "",
-                "size_mb": module.get("size_mb"),
-                "kind": module.get("kind") or "",
-                "speed_mts": module.get("speed_mts"),
-                "configured_mts": module.get("configured_mts"),
-                "manufacturer": module.get("manufacturer") or "",
-                "part_number": module.get("part_number") or "",
-                "rank": module.get("rank"),
-                "timings": timings.get("title") or "",
-                "timings_source": timings.get("source") or "",
-                "spd_speed_mts": timings.get("speed_mts"),
-                "cl": timings.get("cl"),
-                "trcd": timings.get("trcd"),
-                "trp": timings.get("trp"),
-                "tras": timings.get("tras"),
-                "voltage_v": timings.get("voltage_v"),
-            })
-
-        if run is not None:
-            for test_id, outcome in run.tests.items():
-                _insert(conn, "test_status", {
-                    "run_pk": run_pk,
-                    "test_id": test_id,
-                    "status": outcome.status,
-                    "reason": outcome.reason,
-                    "error": outcome.error,
-                })
+        _write_children(conn, run_pk, results, run)
 
     logger.info("Прогон сохранён в базу: id %d, %s", run_pk, _path(path))
+    return run_pk
+
+
+def update_run(run_pk: int, config: RunConfig, results: Dict,
+               run: Optional[RunResult] = None, path: Optional[Path] = None,
+               timestamp: Optional[str] = None) -> int:
+    """
+    Перезаписывает уже сохранённый прогон новым замером
+
+    Номер строки при этом не меняется — в нём весь смысл перезаписи. За номер
+    держатся две вещи: ссылки на дочерние таблицы и связь с порталом
+    (`portal_id`). Портал обновлять запись умеет только по своему номеру,
+    и потеряй мы его — на портале появилась бы вторая карточка вместо
+    поправленной первой.
+
+    Поэтому колонки отправки (`portal_id`, `portal_sent_at`, `portal_hash`)
+    не трогаются вовсе: их пишет `mark_sent` по факту разговора с порталом,
+    а не сохранение в базу. Хэш при этом перестаёт совпадать с новым payload —
+    так и должно быть: по расхождению видно, что на портале лежат прежние
+    числа, а здесь уже новые.
+
+    Args:
+        run_pk: номер перезаписываемой строки в `runs`
+        config: конфиг нового замера
+        results: его плоские метрики
+        run: полная схема нового замера, если она есть
+        timestamp: время сохранения; по умолчанию — сейчас
+
+    Returns:
+        тот же `run_pk` — чтобы вызов читался одинаково с `save_run`
+
+    Raises:
+        ValueError: строки с таким номером в базе нет
+        sqlite3.IntegrityError: `run_id` нового замера занят другой строкой
+    """
+    values = _run_values(config, results, run, timestamp)
+    with session(path) as conn:
+        found = conn.execute("SELECT id FROM runs WHERE id = ?", (run_pk,)).fetchone()
+        if found is None:
+            raise ValueError(f"Прогона с номером {run_pk} в базе нет")
+
+        assignments = ", ".join(f'"{name}" = ?' for name in values)
+        conn.execute(f"UPDATE runs SET {assignments} WHERE id = ?",
+                     [*values.values(), run_pk])
+
+        # Дочерние строки заменяются целиком, а не правятся по одной: у нового
+        # замера может быть другое число карт, модулей и тестов, и правка
+        # оставила бы хвосты от прежнего железа
+        for table in ("metrics", "hardware", "hardware_gpus",
+                      "memory_modules", "test_status"):
+            conn.execute(f"DELETE FROM {table} WHERE run_pk = ?", (run_pk,))
+
+        _write_children(conn, run_pk, results, run)
+
+    logger.info("Прогон %d перезаписан в базе: %s", run_pk, _path(path))
     return run_pk
 
 
@@ -766,9 +908,9 @@ def payload_hash(payload: Dict) -> str:
     """
     Отпечаток отправленного на портал payload
 
-    По нему видно, изменилось ли что-нибудь с момента отправки. Пока портал
-    не умеет обновлять записи, это подсказка человеку; когда научится —
-    условие, при котором обновление вообще нужно посылать.
+    По нему видно, изменилось ли что-нибудь с момента отправки: совпал —
+    на портале ровно эти числа, и обновлять там нечего; разошёлся — прогон
+    перезаписан после отправки, и запись на портале устарела.
     """
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -787,6 +929,20 @@ def mark_sent(run_pk: int, portal_id: Optional[int], payload: Optional[Dict] = N
              run_pk),
         )
     logger.info("Прогон %d помечен отправленным на портал (ID %s)", run_pk, portal_id)
+
+
+def set_description(run_pk: int, description: str, path: Optional[Path] = None):
+    """
+    Меняет описание стенда у сохранённого прогона
+
+    Описание набирают до замера, и пустое замечают только при отправке:
+    портал без него запись не принимает. Числа замера при этом не трогаются,
+    поэтому `saved_at` остаётся прежним — перезаписью прогона это не считается.
+    """
+    with session(path) as conn:
+        conn.execute("UPDATE runs SET description = ? WHERE id = ?",
+                     (description, run_pk))
+    logger.info("Прогону %d задано описание: %s", run_pk, description)
 
 
 def delete_run(run_pk: int, path: Optional[Path] = None):
@@ -992,7 +1148,28 @@ def config_of(run_pk: int, path: Optional[Path] = None) -> Dict[str, object]:
         "measure_mode": row["measure_mode"] or MODE_NETWORK,
         "portal_id": row["portal_id"],
         "portal_sent_at": row["portal_sent_at"],
+        # Хэш отправленного: по нему видно, изменилось ли что-нибудь с момента
+        # отправки. Перезаписанный прогон отличается от лежащего на портале
+        # именно этим — и обновлять там есть что
+        "portal_hash": (row["portal_hash"] if "portal_hash" in row.keys() else None),
     }
+
+
+def run_pk_by_run_id(run_id: str, path: Optional[Path] = None) -> Optional[int]:
+    """
+    Номер строки, в которой этот замер уже лежит, — или None
+
+    Спрашивается до сохранения: `run_id` в базе уникален, и попытка положить
+    один замер второй строкой обрывается ошибкой уникальности. Ошибка эта
+    верная, но человеку она ничего не объясняет — а объяснить есть что:
+    строка уже есть, и её можно перезаписать.
+    """
+    if not run_id:
+        return None
+    with session(path) as conn:
+        row = conn.execute("SELECT id FROM runs WHERE run_id = ?",
+                           (run_id,)).fetchone()
+    return int(row["id"]) if row else None
 
 
 def count_runs(path: Optional[Path] = None) -> int:

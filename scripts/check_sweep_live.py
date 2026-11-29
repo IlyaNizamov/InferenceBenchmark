@@ -10,10 +10,14 @@
 
 1. Без `--allow-engine-control` эндпоинтов перебора нет: `/sweep/configs`
    отвечает 404, и в схеме OpenAPI их тоже нет. С флагом — есть.
-2. Перебор из четырёх конфигураций: две исправные, одна поднимается
+2. С `--engine-log-file` сервис читает лог движка, поднятого руками:
+   раскладка весов по картам и ОЗУ снимается с чужого процесса, а право
+   его запускать при этом не появляется. Обнуление файла при перезапуске
+   движка переживается — иначе лог замолчал бы навсегда.
+3. Перебор из четырёх конфигураций: две исправные, одна поднимается
    с четырьмя слотами вместо одного, одна не стартует вовсе. В таблицу
    попадают только исправные, остальные помечены с причинами.
-3. Зависшая конфигурация, игнорирующая мягкий сигнал, добивается
+4. Зависшая конфигурация, игнорирующая мягкий сигнал, добивается
    эскалацией — иначе она не отдала бы VRAM.
 
 Зависимости сервиса (FastAPI, uvicorn) живут в PEP 723-заголовке
@@ -287,6 +291,41 @@ def engine_pid(service: Service):
     return resp.json().get("pid")
 
 
+def write_engine_log(path: str, lines, truncate: bool = False) -> None:
+    """
+    Пишет строки в файл лога так же, как это делает движок
+
+    Дозапись с немедленным сбросом: `common_log` в llama.cpp делает `fflush`
+    на каждой строке, и сервис обязан видеть их сразу, а не после закрытия
+    файла. Режим `truncate` — это перезапуск движка: файл открывается
+    заново через `fopen(path, "w")` и обнуляется.
+    """
+    with open(path, "w" if truncate else "a", encoding="utf-8") as f:
+        for line in lines:
+            f.write(line + "\n")
+        f.flush()
+
+
+def wait_placement(service: Service, want_hybrid: bool = True,
+                   timeout: float = 20.0) -> dict:
+    """
+    Ждёт, пока сервис дочитает файл и соберёт раскладку
+
+    Тейлер опрашивает файл раз в секунду, поэтому ожидание тут обязательно:
+    сразу после записи раскладки ещё нет, и это не поломка.
+    """
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        resp = service.get("/engine/placement")
+        if resp.status_code == 200:
+            last = resp.json()
+            if last.get("known") and last.get("hybrid") is want_hybrid:
+                return last
+        time.sleep(0.5)
+    raise SystemExit(f"сервис не собрал раскладку за отведённое время: {last}")
+
+
 def main() -> int:
     if shutil.which("uv") is None:
         print("uv не найден: сервис поднимается только им — зависимости "
@@ -334,8 +373,75 @@ def main() -> int:
     finally:
         plain.stop()
 
-    # --- 2. С флагом ----------------------------------------------------------
-    head("2. Сервис С --allow-engine-control: эндпоинты есть")
+    # --- 2. Лог движка, поднятого руками --------------------------------------
+    head("2. Сервис С --engine-log-file: движок поднят руками, лог из файла")
+    log_path = os.path.join(folder, "engine.log")
+    tailing = Service(free_port(), engine_port, ["--engine-log-file", log_path])
+    tailing.start()
+    try:
+        schema = tailing.get("/openapi.json").json()
+        paths = sorted(schema["paths"])
+        print(f"GET /openapi.json → пути: {paths}")
+        assert "/engine/placement" in paths and "/engine/log" in paths, paths
+        assert not any(path.startswith("/sweep") for path in paths), paths
+        print("Вывод: чтение лога появилось, право запускать движок — нет: "
+              "это разные ключи и разные права")
+
+        health = tailing.get("/health").json()
+        print(f"GET /health → источники лога: {health['engine_log']}")
+        assert health["engine_log"] == ["file"], health["engine_log"]
+
+        resp = tailing.get("/engine/placement")
+        print(f"GET /engine/placement (файла ещё нет) → {resp.status_code} "
+              f"{json.dumps(resp.json()['detail'], ensure_ascii=False)[:160]}")
+        assert resp.status_code == 409, resp.status_code
+
+        # Ровно то, что печатает llama-server при загрузке гибридного MoE:
+        # `-ngl 999` вместе с переносом экспертов в ОЗУ
+        write_engine_log(log_path, [
+            "build: 10446 (abc1234) with cc (GCC) 15.2.0 for x86_64-linux-gnu",
+            "load_tensors: offloading 48 repeating layers to GPU",
+            "load_tensors: offloaded 49/49 layers to GPU",
+            "load_tensors:        CUDA0 model buffer size =  9216.00 MiB",
+            "load_tensors:   CPU_Mapped model buffer size = 27648.00 MiB",
+            "srv    init: initializing slots, n_slots = 4",
+        ])
+        placement = wait_placement(tailing)
+        print(f"GET /engine/placement → {json.dumps(placement, ensure_ascii=False)}")
+        assert placement["layers_offloaded"] == 49, placement
+        assert placement["hybrid"] is True, placement
+        assert abs(placement["gpu_share"] - 0.25) < 1e-6, placement
+        print("Вывод: " + placement["summary"])
+
+        warnings = tailing.get("/engine/warnings").json()
+        kinds = [w["kind"] for w in warnings["blocking"]]
+        print(f"GET /engine/warnings → блокирующие: {kinds}")
+        assert kinds == ["slots"], warnings
+        print("Вывод: четыре слота вместо одного видны сервису и у чужого "
+              "движка — по тому же логу")
+
+        head("3. Движок перезапустили: файл лога обнулён")
+        # `llama.cpp` открывает файл лога через `fopen(path, "w")`: перезапуск
+        # движка стирает файл, и тейлер обязан это пережить
+        write_engine_log(log_path, [
+            "load_tensors: offloaded 49/49 layers to GPU",
+            "load_tensors:        CUDA0 model buffer size = 36864.00 MiB",
+            "load_tensors:   CPU_Mapped model buffer size =   210.00 MiB",
+            "srv    init: initializing slots, n_slots = 1",
+        ], truncate=True)
+        placement = wait_placement(tailing, want_hybrid=False)
+        print(f"GET /engine/placement → {json.dumps(placement, ensure_ascii=False)}")
+        assert placement["hybrid"] is False, placement
+        assert placement["buffers_mb"]["CUDA0"] == 36864.0, placement
+        warnings = tailing.get("/engine/warnings").json()
+        assert warnings["blocking"] == [], warnings
+        print("Вывод: обнулённый файл прочитан заново, раскладка и "
+              "предупреждения взяты от нового запуска, а не от прошлого")
+    finally:
+        tailing.stop()
+
+    # --- 4. С флагом ----------------------------------------------------------
+    head("4. Сервис С --allow-engine-control: эндпоинты есть")
     service = Service(free_port(), engine_port,
                       ["--allow-engine-control", "--engine-configs", configs_path])
     service.start()
@@ -352,7 +458,7 @@ def main() -> int:
         for config in listed["configs"]:
             print(f"    {config['id']}: {config['title']} {config['args']}")
 
-        head("3. Движок поднят не сервисом: лога нет")
+        head("5. Движок поднят не сервисом: лога нет")
         resp = service.get("/engine/log")
         print(f"GET /engine/log → {resp.status_code} "
               f"{json.dumps(resp.json(), ensure_ascii=False)}")
@@ -362,7 +468,7 @@ def main() -> int:
               f"{json.dumps(resp.json(), ensure_ascii=False)}")
         assert resp.status_code == 409, resp.status_code
 
-        head("4. Идентификатор не из белого списка и аргументы в теле запроса")
+        head("6. Идентификатор не из белого списка и аргументы в теле запроса")
         resp = service.post("/sweep", {"configs": ["my-own-config"],
                                        "tests": ["seq_no_so"],
                                        "confirm_restart": True})
@@ -388,7 +494,7 @@ def main() -> int:
               f"{json.dumps(resp.json(), ensure_ascii=False)[:260]}")
         assert resp.status_code == 422, resp.status_code
 
-        head("5. Перебор четырёх конфигураций")
+        head("7. Перебор четырёх конфигураций")
         state = run_sweep(service,
                           ["layer-ub512", "tensor-ub1024", "four-slots", "wont-start"],
                           ["seq_no_so", "latency"])
@@ -397,7 +503,7 @@ def main() -> int:
         print(f"Статус перебора: {state['status']}, "
               f"откат: «{state['restored']}» — {state['restore_note']}")
 
-        head("6. Лог движка после перебора: движок поднят сервисом")
+        head("8. Лог движка после перебора: движок поднят сервисом")
         resp = service.get("/engine/log", params={"lines": 8})
         log = resp.json()
         print(f"GET /engine/log → {resp.status_code}, конфигурация "
@@ -409,7 +515,7 @@ def main() -> int:
         print("GET /engine/warnings → "
               f"{json.dumps(warnings, ensure_ascii=False)[:300]}")
 
-        head("7. Зависшая конфигурация: остановка с эскалацией сигнала")
+        head("9. Зависшая конфигурация: остановка с эскалацией сигнала")
         state = run_sweep(service, ["hung", "layer-ub512"], ["seq_no_so"])
         for row in state["rows"]:
             print(f"  {row['config_id']}: остановка предыдущего движка — "

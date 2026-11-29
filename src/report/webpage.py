@@ -752,18 +752,18 @@ _SCRIPT = r"""
       var rows = ['<b>' + fmtX(best, spec.xFormat) +
                   (spec.xFormat === "tokens" ? " ток." : "") + '</b>'];
       visible.forEach(function (entry) {
-        var found = null;
-        entry.item.points.forEach(function (point) {
-          if (point[0] === best) found = point;
+        entry.item.points.forEach(function (point, index) {
+          if (point[0] !== best) return;
+          markers.appendChild(el("circle", {
+            cx: sx(point[0]), cy: sy(point[1]), r: 5.5, fill: entry.color,
+            stroke: cssVar("--bg"), "stroke-width": 2
+          }));
+          var label = entry.item.labels && entry.item.labels[index];
+          rows.push('<div class="row"><span class="dot" style="background:' +
+                    entry.color + '"></span>' + escapeHtml(entry.item.title) +
+                    (label ? " · " + escapeHtml(label) : "") + ": <b>" +
+                    fmtNumber(point[1], spec.yDigits) + "</b></div>");
         });
-        if (!found) return;
-        markers.appendChild(el("circle", {
-          cx: sx(found[0]), cy: sy(found[1]), r: 5.5, fill: entry.color,
-          stroke: cssVar("--bg"), "stroke-width": 2
-        }));
-        rows.push('<div class="row"><span class="dot" style="background:' +
-                  entry.color + '"></span>' + escapeHtml(entry.item.title) +
-                  ": <b>" + fmtNumber(found[1], spec.yDigits) + "</b></div>");
       });
       hover.setAttribute("x1", sx(best));
       hover.setAttribute("x2", sx(best));

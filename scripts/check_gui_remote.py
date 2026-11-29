@@ -105,7 +105,9 @@ opened_urls = []
 report_view_module.webbrowser.open = lambda url: opened_urls.append(url)
 
 # Портал: справочники подставляем сами, в сеть не ходим
-REFERENCE_MODELS = [{'id': 1, 'name': 'Qwen3-Coder-30B'}]
+REFERENCE_MODELS = [{'id': 1, 'name': 'Qwen3-Coder-30B', 'base_model': 5,
+                    'base_model_display': 'Qwen3-Coder-30B'}]
+REFERENCE_BASE_MODELS = [{'id': 5, 'name': 'Qwen3-Coder-30B'}]
 REFERENCE_INFERENCE = [{'id': 2, 'name': 'llama.cpp'}]
 REFERENCE_VERSIONS = [{'id': 3, 'inference': 2, 'version': 'b6100',
                        'inference_display': 'llama.cpp'}]
@@ -133,6 +135,7 @@ def _fake_fetch(self) -> bool:
     if not portal_available[0]:
         return False
     self.models = list(REFERENCE_MODELS)
+    self.base_models = list(REFERENCE_BASE_MODELS)
     self.inference_types = list(REFERENCE_INFERENCE)
     self.inference_versions = list(REFERENCE_VERSIONS)
     self.gpu_models = list(REFERENCE_GPUS)
@@ -209,7 +212,16 @@ def _fake_create(self, endpoint, data):
     return {'id': portal_next_id[0]}
 
 
+def _fake_update(self, endpoint, portal_id, data):
+    """Правка записи портала: номер не меняется — в этом весь её смысл"""
+    portal_calls.append((f"{endpoint}{portal_id}/", data))
+    if not portal_available[0]:
+        return None
+    return {'id': int(portal_id)}
+
+
 ApiDataManager.create_entry = _fake_create
+ApiDataManager.update_entry = _fake_update
 QDialog.exec = lambda self: dialogs.append(("dialog", self.windowTitle(), "")) or 0
 
 
@@ -223,6 +235,52 @@ application = QApplication(sys.argv)
 import app.window as window_module  # noqa: E402
 from app.window import MainWindow  # noqa: E402
 from report.model import Chart, Note, Table  # noqa: E402
+
+# Вопросы с тремя ответами («новой строкой», «поверх прежнего», «отмена»)
+# заданы кнопками QMessageBox, и читается такой ответ по нажатой кнопке,
+# а не по коду возврата — подменить его статикой, как `question`, нечем.
+# Поэтому подменяются сами вопросы окна: что ответил человек, задаётся
+# проверкой перед вызовом
+save_answer = [None]
+picked_run = [None]
+portal_answer = [None]
+
+
+def _ask_save(self):
+    """«Как сохранить этот замер?» — ответ задан проверкой"""
+    dialogs.append(("question", "Сохранение прогона", str(save_answer[0])))
+    return save_answer[0]
+
+
+def _pick_run(self, history):
+    """«Какой прогон перезаписать» — строку выбирает проверка, а не человек"""
+    dialogs.append(("choice", "Какой прогон перезаписать",
+                    str((picked_run[0] or {}).get('id'))))
+    return picked_run[0]
+
+
+def _ask_portal(self, portal_id):
+    """«Обновить карточку на портале или завести вторую»"""
+    dialogs.append(("question", "Прогон уже на портале", f"№{portal_id}"))
+    return portal_answer[0]
+
+
+# Ответ на «из каких весов собрана эта модель»: строка — принять, None —
+# «потом». Оставить вопрос настоящим нельзя, модальное окно остановит
+# проверку навсегда — на этом в проекте уже наступали
+base_model_answer = [None]
+
+
+def _ask_base_model(self, model_name):
+    """«Из каких весов собрана сборка»"""
+    dialogs.append(("base_model", "Базовая модель", model_name))
+    return base_model_answer[0]
+
+
+MainWindow._ask_save_target = _ask_save
+MainWindow._pick_run_to_overwrite = _pick_run
+MainWindow._ask_portal_target = _ask_portal
+MainWindow._ask_base_model = _ask_base_model
 
 
 def _ini_settings(organization: str, name: str) -> QSettings:
@@ -854,36 +912,120 @@ ok("прогон без полной схемы читается по колон
 
 
 print()
-print("Отметка отправки на портал")
+print("Сохранение: новой строкой или поверх прежней")
 
-db.mark_sent(run_pk, 77, {"description": "проверка колонок"})
+# Свежий замер, какого в базе ещё нет: у него свой идентификатор прогона,
+# и лечь он может как новой строкой, так и поверх любой прежней
+FRESH = RunResult(
+    run_id="20260820-101500",
+    started_at="2026-08-20T10:15:00",
+    finished_at="2026-08-20T10:40:00",
+    measure_mode=MODE_LOCAL,
+    target={"model": "Qwen3-Coder-30B", "inference": "llama.cpp"},
+    tests={
+        'seq_no_so': TestOutcome(status=STATUS_OK, metrics={'seq_no_so': 55.0}),
+        'seq_so': TestOutcome(status=STATUS_OK, metrics={'seq_so': 47.0}),
+        'par_no_so': TestOutcome(status=STATUS_OK, metrics={'par_no_so': 24.0}),
+        'par_so': TestOutcome(status=STATUS_OK, metrics={'par_so': 21.0}),
+        'throughput': TestOutcome(status=STATUS_OK, metrics={
+            'throughput_no_so': 190.0, 'throughput_so': 160.0,
+        }),
+        'latency': TestOutcome(status=STATUS_OK, metrics={
+            'ttft_short': 0.08, 'gen_tps': 55.0,
+        }),
+        'prefill': TestOutcome(status=STATUS_OK, metrics={'prefill_tps': 2450.0}),
+    },
+)
+
+
+def fresh_config() -> dict:
+    """Шапка свежего замера: справочники знакомые, номера портала нет"""
+    return {
+        'inference': "llama.cpp", 'inference_ref_id': None,
+        'model': "Qwen3-Coder-30B", 'model_ref_id': None,
+        'base_url': "http://10.10.1.32:8000/v1", 'launch': "llama-server -m qwen.gguf",
+        'gpu_count': 2, 'gpu_models': ["NVIDIA RTX 6000 Ada Generation"] * 2,
+        'description': "пересняли на новых флагах", 'parallel': 4,
+        'inference_version': "b6100", 'inference_version_ref_id': None,
+        'is_docker': False, 'run_id': FRESH.run_id,
+    }
+
+
+# Строка, которую будем перезаписывать, уже уехала на портал: связь с ним —
+# главное, что перезапись обязана сберечь
+db.mark_sent(legacy_pk, 77, {"description": "старый прогон"})
 window.load_history()
-sent = next(item for item in window.history_rows if item['id'] == run_pk)
+sent = next(item for item in window.history_rows if item['id'] == legacy_pk)
 assert sent['portal_state'] == "№77", sent['portal_state']
-ok(f"отправленный прогон помечен в истории: {sent['portal_state']}")
+ok(f"прогон, уехавший на портал, помечен в истории: {sent['portal_state']}")
 
-window.history_table.clearSelection()
-window.history_table.selectRow(1)
-window.load_history_row_to_results()
-assert window.current_config['portal_id'] == 77
-
-# Вторая отправка обязана спросить: обновлять записи портал не умеет,
-# и молчаливое согласие завело бы там дубль. Отвечаем «нет» — и ничего
-# не должно произойти
-dialogs.clear()
-question_answer = QMessageBox.StandardButton.No
-window.send_results_to_api()
-kind, title, text = last_dialog()
-assert title == "Прогон уже отправлен", last_dialog()
-assert "77" in text and "вторую строку" in text, text
-assert "отменена" in window.status_bar.currentMessage(), window.status_bar.currentMessage()
-ok("повторная отправка переспрашивает, объясняет почему и при отказе не идёт")
-
-# Прогон, которого в базе нет, пометить негде — и об этом надо сказать сразу
+window.current_run = FRESH
 window.current_run_pk = None
-note = window._remember_portal_id(101, {"description": "x"})
-assert "не сохранён в базе" in note, note
-ok("отправка несохранённого прогона предупреждает, что пометка не записана")
+window.current_results = FRESH.flat_metrics()
+window.current_config = fresh_config()
+
+before = db.count_runs()
+save_answer[0] = None
+dialogs.clear()
+window.save_results_to_db()
+assert db.count_runs() == before, "отказ от сохранения не пишет в базу ничего"
+assert "отменено" in window.status_bar.currentMessage(), window.status_bar.currentMessage()
+ok("вопрос «как сохранить» при отказе не оставляет в базе ничего")
+
+# Перезапись необратима, поэтому переспрашивается ещё раз — с показом того,
+# что именно заменяется. Отказ обязан оставить прежнюю строку нетронутой
+save_answer[0] = MainWindow.SAVE_OVERWRITE
+picked_run[0] = next(item for item in window.history_rows if item['id'] == legacy_pk)
+question_answer = QMessageBox.StandardButton.No
+dialogs.clear()
+window.save_results_to_db()
+kind, title, text = last_dialog()
+assert kind == "question" and title == "Перезапись прогона", last_dialog()
+assert "Отменить это нельзя" in text and "77" in text, text
+assert db.results_of(legacy_pk)['seq_no_so'] == 30.0, "числа прежней строки целы"
+assert db.count_runs() == before
+ok("перезапись показывает заменяемую строку и её номер на портале, "
+   "отказ ничего не трогает")
+
+question_answer = QMessageBox.StandardButton.Yes
+dialogs.clear()
+window.save_results_to_db()
+
+assert db.count_runs() == before, "перезапись не заводит вторую строку"
+assert window.current_run_pk == legacy_pk, window.current_run_pk
+assert db.results_of(legacy_pk)['seq_no_so'] == 55.0, db.results_of(legacy_pk)
+assert db.config_of(legacy_pk)['description'] == "пересняли на новых флагах"
+ok(f"замер лёг поверх строки №{legacy_pk}, её номер в базе не изменился")
+
+# Ровно то, ради чего перезапись и затевалась: номер записи на портале
+# остался при строке, и отправка теперь сможет обновить там ту же карточку
+assert db.config_of(legacy_pk)['portal_id'] == 77
+assert window.current_config['portal_id'] == 77, window.current_config['portal_id']
+assert last_dialog()[0] == "information" and "77" in last_dialog()[2], last_dialog()
+ok("связь с порталом пережила перезапись и подтянулась в текущий конфиг")
+
+# Строка, откуда поднят результат, обновляется без выбора из списка
+window.current_results = dict(window.current_results, seq_no_so=58.0)
+save_answer[0] = MainWindow.SAVE_SAME
+dialogs.clear()
+window.save_results_to_db()
+assert db.count_runs() == before
+# Читаем по колонке метрик, а не через `results_of`: та поднимает числа
+# из полной схемы прогона, а правилась здесь именно плоская метрика
+in_history = next(item for item in db.list_runs() if item['id'] == legacy_pk)
+assert in_history['seq_no_so'] == 58.0, in_history['seq_no_so']
+ok("«обновить эту строку» пишет туда же, откуда результат поднят")
+
+# Один замер — одна строка: второй раз новой строкой он лечь не может,
+# и сказать об этом надо словами, а не ошибкой уникальности из SQLite
+save_answer[0] = MainWindow.SAVE_NEW
+dialogs.clear()
+window.save_results_to_db()
+kind, title, text = last_dialog()
+assert kind == "information" and f"№{legacy_pk}" in text, last_dialog()
+assert "идентификатор" in text, text
+assert db.count_runs() == before
+ok("сохранение того же замера второй строкой отклонено с объяснением")
 
 
 print()
@@ -899,7 +1041,11 @@ assert len(exported_lines) == 4, exported_lines[:1]
 ok(f"история выгружена в CSV прежнего формата: строк {len(exported_lines) - 1}")
 
 window.history_table.clearSelection()
-window.history_table.selectRow(0)
+# Строка выбирается по своему номеру в базе, а не по позиции: перезаписанный
+# прогон встаёт в истории первым, и позиция 0 означала бы уже другую строку
+window.history_table.selectRow(
+    next(index for index, item in enumerate(window.history_rows)
+         if item['id'] == newer_pk))
 dialogs.clear()
 question_answer = QMessageBox.StandardButton.No
 window.delete_selected_run()
@@ -1040,6 +1186,20 @@ assert window.inference_version_combo.findText("b7000") >= 0, \
     "версия заводится у выбранного движка и сразу попадает в его список"
 ok("версия движка заводится вместе со ссылкой на сам движок")
 
+# Кнопка «Добавить» стоит у каждой из пяти таблиц, и каждый вид справочника
+# обязан знать, о чём спрашивать. Базовая модель этого не знала: обработчик
+# падал на незнакомом ключе ещё до окна ввода, а исключение в слоте Qt рушит
+# всё приложение, а не одну кнопку
+input_item[0] = "llama.cpp"
+for kind, added in ((references.KIND_BASE_MODEL, "Qwen3-Next-80B"),
+                    (references.KIND_INFERENCE, "mistral.rs"),
+                    (references.KIND_GPU, "RTX 5090"),
+                    (references.KIND_VERSION, "b7001")):
+    input_text[0] = added
+    window.add_reference(kind)
+    assert reference_row(kind, added) >= 0, (kind, added)
+ok("«Добавить» работает у всех справочников, включая базовые модели")
+
 select_reference(references.KIND_MODEL, "GLM-4.6-Air")
 input_text[0] = "Qwen3-Coder-30B"
 dialogs.clear()
@@ -1116,10 +1276,28 @@ window.test_checkboxes[runnable_id].setChecked(True)
 UNKNOWN_MODEL = "Qwen3-VL-8B-Instruct"
 assert reference_row(references.KIND_MODEL, UNKNOWN_MODEL) < 0
 window.model_combo.setCurrentText(UNKNOWN_MODEL)
+
+# Пустое описание останавливает замер до всего остального: портал такой
+# результат не примет, а узнавать об этом после прогона поздно
+window.description_edit.setText("   ")
 dialogs.clear()
 window.start_benchmark()
+assert not FakeWorker.started, "без описания прогон начаться не должен"
+assert reference_row(references.KIND_MODEL, UNKNOWN_MODEL) < 0, \
+    "отказ по описанию не должен заводить записи справочника"
+assert dialogs and dialogs[0][0] == "warning", dialogs
+assert window.tab_widget.currentWidget() is window.params_tab
+ok("пустое описание остановило замер до заведения справочников")
 
-assert not dialogs, f"незнакомая модель не повод показывать окно: {dialogs}"
+window.description_edit.setText("Ryzen 5 3600, 64 ГБ, PCIe 4")
+dialogs.clear()
+# «Потом»: базовую модель человек отложил — замер важнее порядка в справочнике
+base_model_answer[0] = None
+window.start_benchmark()
+
+# Единственное окно здесь — вопрос о базовой модели, и он ничего не отменяет:
+# незнакомое название прогон останавливать не должно
+assert [item[0] for item in dialogs] == ["base_model"], dialogs
 assert FakeWorker.started, "прогон обязан был начаться"
 started_config = FakeWorker.started[-1]
 assert started_config['model'] == UNKNOWN_MODEL, started_config['model']
@@ -1250,6 +1428,134 @@ for name, portal_id in known_ids.items():
     assert merged[name] == portal_id, (name, portal_id, merged[name])
 ok("загрузка с портала добавила чужое и не переписала номера своих записей")
 
+# Базовая модель приезжает с портала своим номером, и сборка связывается
+# по нему, а не по имени: имя там мог поправить владелец
+linked = next(entry for entry in window.refs['models']
+              if entry['name'] == 'Qwen3-Coder-30B')
+assert linked['base_model'] == 'Qwen3-Coder-30B', linked
+assert linked['base_model_portal_id'] == 5, linked
+ok("сборка связана с базовой моделью по её номеру на портале")
+
+
+print()
+print("Базовая модель у новой сборки")
+
+# Согласие: человек принял угаданное — сборка сразу отнесена к весам
+BUILD = "unsloth/Qwen3.6-27B-NVFP4"
+base_model_answer[0] = "Qwen3.6-27B"
+dialogs.clear()
+input_text[0] = BUILD
+input_accepted[0] = True
+window.add_reference(references.KIND_MODEL)
+
+asked = [item[2] for item in dialogs if item[0] == "base_model"]
+assert asked == [BUILD], dialogs
+built = next(entry for entry in window.refs['models'] if entry['name'] == BUILD)
+assert built['base_model'] == "Qwen3.6-27B", built
+ok(f"новая сборка «{BUILD}» отнесена к базовой модели «Qwen3.6-27B»")
+
+# Вторая сборка тех же весов ложится на ту же базовую запись — ради этого
+# справочник и заводился: на витрине это одна строка, а не две
+SECOND_BUILD = "nvidia/Qwen3.6-27B-NVFP4"
+input_text[0] = SECOND_BUILD
+window.add_reference(references.KIND_MODEL)
+second = next(entry for entry in window.refs['models'] if entry['name'] == SECOND_BUILD)
+assert second['base_model_id'] == built['base_model_id'], (built, second)
+assert len([item for item in window.refs['base_models']
+            if item['name'] == "Qwen3.6-27B"]) == 1, window.refs['base_models']
+ok("вторая сборка тех же весов легла на ту же базовую модель, дубля не завелось")
+
+# Таблица показывает базовую там же, где номер портала: обе колонки читаются
+# как «сюда ещё надо вернуться», когда пусты
+model_table = window.reference_tables[references.KIND_MODEL]
+base_column = model_table.columnCount() - 2
+row = next(index for index in range(model_table.rowCount())
+           if model_table.item(index, 1).text() == BUILD)
+assert model_table.item(row, base_column).text() == "Qwen3.6-27B", \
+    model_table.item(row, base_column).text()
+ok("в таблице моделей появилась колонка с базовой моделью")
+
+# Отказ: «Потом» ничего не ломает — сборка живёт без базовой, прочерк виден
+base_model_answer[0] = None
+input_text[0] = "Qwen3.8-Flash-Next"
+window.add_reference(references.KIND_MODEL)
+undecided = next(entry for entry in window.refs['models']
+                 if entry['name'] == "Qwen3.8-Flash-Next")
+assert undecided['base_model_id'] is None, undecided
+undecided_row = next(index for index in range(model_table.rowCount())
+                     if model_table.item(index, 1).text() == "Qwen3.8-Flash-Next")
+assert model_table.item(undecided_row, base_column).text() == "—"
+ok("отложенный ответ оставляет сборку без базовой, и это видно прочерком")
+
+# Смена базовой руками — единственный путь, которым заполненное поле меняется.
+# Строку ищем заново: после каждой правки таблица перерисовывается, и номер
+# строки, снятый до неё, указывает уже на чужую запись
+def select_model(name: str):
+    """Выбирает строку сборки в таблице моделей по её названию"""
+    model_table.clearSelection()
+    index = next(number for number in range(model_table.rowCount())
+                 if model_table.item(number, 1).text() == name)
+    model_table.selectRow(index)
+
+
+select_model(BUILD)
+input_text[0] = ""
+input_item[0] = "Qwen3.8-27B"
+window.change_base_model()
+moved = next(entry for entry in window.refs['models'] if entry['name'] == BUILD)
+assert moved['base_model'] == "Qwen3.8-27B", moved
+
+select_model(BUILD)
+input_item[0] = "Qwen3.6-27B"
+window.change_base_model()
+assert next(entry for entry in window.refs['models']
+            if entry['name'] == BUILD)['base_model'] == "Qwen3.6-27B"
+# Соседняя сборка при этом не сдвинулась: правится выбранная строка, а не та,
+# что была выбрана до перерисовки
+assert next(entry for entry in window.refs['models']
+            if entry['name'] == SECOND_BUILD)['base_model'] == "Qwen3.6-27B"
+ok("базовую модель сборки можно сменить руками — и вернуть обратно")
+
+
+print()
+print("Выгрузка сборок вместе с их базовыми моделями")
+
+# Перед выгрузкой окно спрашивает про сборки без базовой: портал править
+# записи справочника не даёт, и уехавшая без базовой останется такой
+base_model_answer[0] = "Qwen3.8-Flash-Next"
+portal_calls.clear()
+dialogs.clear()
+question_answer = QMessageBox.StandardButton.Yes
+window.push_references_to_portal()
+
+asked = [item[2] for item in dialogs if item[0] == "base_model"]
+assert "Qwen3.8-Flash-Next" in asked, dialogs
+ok("перед выгрузкой окно спросило базовую у сборки, у которой её не было")
+
+endpoints = [endpoint for endpoint, _ in portal_calls if endpoint != "fetch"]
+assert "base-models/" in endpoints, endpoints
+assert endpoints.index("base-models/") < endpoints.index("model-names/"), endpoints
+ok("базовые модели уехали раньше своих сборок")
+
+# В теле сборки уезжает номер портала базовой, а не локальный и не имя:
+# подставленный местный номер привязал бы сборку к чужим весам
+build_payload = next(data for endpoint, data in portal_calls
+                     if endpoint == "model-names/" and data.get('name') == BUILD)
+assert isinstance(build_payload['base_model'], int), build_payload
+sent_base = next(data for endpoint, data in portal_calls
+                 if endpoint == "base-models/" and data.get('name') == "Qwen3.6-27B")
+sent_number = next(entry['portal_id'] for entry in window.refs['base_models']
+                   if entry['name'] == "Qwen3.6-27B")
+assert build_payload['base_model'] == sent_number, (build_payload, sent_number)
+assert build_payload['base_model'] != next(
+    entry['base_model_id'] for entry in window.refs['models']
+    if entry['name'] == BUILD), "локальный номер на портал уехать не имеет права"
+ok(f"сборка уехала с портальным номером базовой: №{build_payload['base_model']}")
+
+# Все записи разошлись: ничего не осталось ждать следующего раза
+assert not sum(len(rows) for rows in references.pending().values()), references.pending()
+ok("после выгрузки в очереди не осталось ни сборок, ни базовых моделей")
+
 
 print()
 print("Сводный отчёт по нескольким строкам истории")
@@ -1267,7 +1573,9 @@ third_pk = db.save_run(third_config, third_run.flat_metrics(), third_run,
                        timestamp="2026-08-18 10:00:00")
 
 window.load_history()
-assert [item['id'] for item in window.history_rows] == [third_pk, run_pk, legacy_pk], \
+# Первой идёт перезаписанная строка: сохранена она только что, а история
+# сортируется по времени сохранения, а не по времени замера
+assert [item['id'] for item in window.history_rows] == [legacy_pk, third_pk, run_pk], \
     [item['id'] for item in window.history_rows]
 
 window.history_table.setSelectionMode(window.history_table.SelectionMode.MultiSelection)
@@ -1295,9 +1603,31 @@ assert "Сводный отчёт" in window.status_bar.currentMessage(), window
 ok("кнопка отправки погашена, а «Результаты» больше не выдают себя за прогон")
 
 comparison = window.report_view.report
+
+# Строка методики 1: такой была строка от 1 января, пока её не перезаписали
+# новым замером выше. Сравнивать несравнимое окно обязано отказываться
+old_config = RunConfig(
+    inference="llama.cpp", model="Qwen3-Coder-30B",
+    base_url="http://10.10.1.32:8000/v1", description="совсем старый прогон",
+    gpu_count=1, gpu_models=["NVIDIA RTX 6000 Ada Generation"],
+    measure_mode=MODE_NETWORK, run_id="20260102-100000",
+)
+old_pk = db.save_run(old_config, {
+    'seq_no_so': 28.0, 'methodology_version': 1, 'measure_mode': MODE_NETWORK,
+}, None, timestamp="2026-01-02 10:00:00")
+window.load_history()
+
+
+def history_row(run_pk: int) -> int:
+    """Позиция строки истории по её номеру в базе"""
+    return next(index for index, item in enumerate(window.history_rows)
+                if item['id'] == run_pk)
+
+
+window.history_table.setSelectionMode(window.history_table.SelectionMode.MultiSelection)
 window.history_table.clearSelection()
-window.history_table.selectRow(0)
-window.history_table.selectRow(2)
+window.history_table.selectRow(history_row(third_pk))
+window.history_table.selectRow(history_row(old_pk))
 dialogs.clear()
 window.load_history_row_to_results()
 kind, title, text = last_dialog()
@@ -1482,6 +1812,148 @@ ok("после согласия уехало посчитанное число, 
 
 
 print()
+print("Отправка на портал: обновить карточку или завести вторую")
+
+# Возвращаем на «Результаты» перезаписанный прогон: справочники к этому месту
+# уже связаны с порталом, и видно именно то, что проверяется, — правка записи
+# вместо создания второй
+window.current_run = FRESH
+window.current_run_pk = legacy_pk
+window.current_results = dict(FRESH.flat_metrics(), seq_no_so=58.0)
+window.current_config = dict(
+    fresh_config(),
+    portal_id=db.config_of(legacy_pk)['portal_id'],
+    portal_sent_at=db.config_of(legacy_pk)['portal_sent_at'],
+)
+assert window.current_config['portal_id'] == 77, window.current_config['portal_id']
+
+# Прогон перезаписан после отправки — значит на портале лежат прежние числа.
+# Отправка обязана спросить, что с ними делать, и при отказе не ходить в сеть
+portal_calls.clear()
+dialogs.clear()
+portal_answer[0] = None
+window.send_results_to_api()
+assert last_dialog()[1] == "Прогон уже на портале", last_dialog()
+assert not portal_calls, portal_calls
+assert "отменена" in window.status_bar.currentMessage(), window.status_bar.currentMessage()
+ok("прогон, уже уехавший на портал, переспрашивает и при отказе не идёт в сеть")
+
+portal_calls.clear()
+dialogs.clear()
+portal_answer[0] = MainWindow.PORTAL_UPDATE
+window.send_results_to_api()
+
+updated = [call for call in portal_calls if call[0] == "results/77/"]
+assert len(updated) == 1, portal_calls
+assert not [call for call in portal_calls if call[0] == "results/"], \
+    "обновление обязано идти правкой записи, а не созданием второй"
+assert updated[0][1]['sequential_no_so'] == 58.0, updated[0][1]
+assert updated[0][1]["capacity_curve"] is None and updated[0][1]["capacity_at_itl"] is None, \
+    "замена прогоном без лестницы должна очистить прежнюю ёмкость"
+assert last_dialog()[0] == "information" and "обновлена" in last_dialog()[2], last_dialog()
+ok("обновление ушло правкой записи №77 и с новыми числами")
+
+assert window.current_config['portal_id'] == 77
+assert db.config_of(legacy_pk)['portal_id'] == 77
+sent = next(item for item in window.history_rows if item['id'] == legacy_pk)
+assert sent['portal_state'] == "№77", sent['portal_state']
+row = db.run_details(legacy_pk)['run']
+assert row['saved_at'] <= row['portal_sent_at'], \
+    "после обновления дата отправки обязана догнать дату сохранения"
+ok("номер на портале не изменился, а дата отправки обновилась")
+
+# Вторая строка на портале — редкий, но законный случай: те же справочники,
+# другие флаги запуска, и обе строки должны стоять рядом
+portal_calls.clear()
+dialogs.clear()
+portal_answer[0] = MainWindow.PORTAL_CREATE
+window.send_results_to_api()
+
+created = [call for call in portal_calls if call[0] == "results/"]
+assert len(created) == 1, portal_calls
+new_portal_id = window.current_config['portal_id']
+assert isinstance(new_portal_id, int) and new_portal_id != 77, new_portal_id
+assert db.config_of(legacy_pk)['portal_id'] == new_portal_id
+ok(f"вторая отправка по явному выбору завела на портале запись №{new_portal_id}")
+
+# Прогон, которого в базе нет, пометить негде — и об этом надо сказать сразу
+window.current_run_pk = None
+note = window._remember_portal_id(101, {"description": "x"})
+assert "не сохранён в базе" in note, note
+ok("отправка несохранённого прогона предупреждает, что пометка не записана")
+
+print()
+print("Подбор оборудования по лестнице параллельности")
+
+capacity_index = next(i for i in range(window.tab_widget.count())
+                      if window.tab_widget.tabText(i) == "Подбор")
+assert window.tab_widget.widget(capacity_index) is window.capacity_tab
+assert window.tab_widget.tabText(1) == "Результаты", \
+    "окно переключается на «Результаты» по номеру 1 — новая вкладка его не сдвигает"
+window.capacity_tab.set_current_run(None)
+assert window.capacity_tab.source_combo.count() == 0, \
+    "в истории нет прогонов с лестницей — выбирать нечего"
+assert "Нет прогона с лестницей" in window.capacity_tab.verdict.text()
+ok("вкладка «Подбор» на месте; без лестницы честно говорит, что считать не из чего")
+
+# Живая кривая vLLM с 10.10.1.32: TP 2, `--max-num-seqs 4`, на батче 8
+# четыре запроса ждали — её же считает `check_capacity_math.py`
+ladder_curve = [
+    dict(concurrency=1, per_user_tps=302.86, aggregate_tps=302.77, ttft_p50=1.0223,
+         ttft_p95=1.0309, itl_p50=0.0, itl_p95=0.0, tokens_per_chunk=3.0324,
+         burst_share=0.9533, attempted=2, failed=0),
+    dict(concurrency=4, per_user_tps=193.83, aggregate_tps=598.55, ttft_p50=1.0218,
+         ttft_p95=1.0337, itl_p50=0.0087, itl_p95=0.0141, tokens_per_chunk=2.9184,
+         burst_share=0.4178, attempted=8, failed=0, engine_running_max=4,
+         engine_waiting_max=0),
+    dict(concurrency=8, per_user_tps=133.54, aggregate_tps=665.43, ttft_p50=1.4375,
+         ttft_p95=3.3515, itl_p50=0.0134, itl_p95=0.0144, tokens_per_chunk=2.9085,
+         burst_share=0.2029, attempted=16, failed=0, engine_running_max=4,
+         engine_waiting_max=4),
+]
+ladder_run = RunResult(
+    run_id="20261030-capacity", started_at="2026-10-30T12:00:00",
+    finished_at="2026-10-30T12:01:00",
+    target={"launch_facts": {"replica_gpus": 2, "slots": 4}},
+    tests={"concurrency": TestOutcome(
+        status=STATUS_OK,
+        metrics={"capacity_at_itl": 4, "capacity_peak_tps": 598.55,
+                 "capacity_peak_batch": 4, "capacity_user_drop": 36.0},
+        details={"curve": ladder_curve, "slots": 4, "replica_gpus": 2,
+                 "slots_source": "строка запуска (--max-num-seqs)",
+                 "observed_slots": 4})},
+)
+tab = window.capacity_tab
+tab.set_current_run(ladder_run)
+assert tab.source_combo.itemText(0).startswith("Текущий прогон"), tab.source_combo.itemText(0)
+tab.peak_rps.setValue(5.0)
+assert "5 реплик по 2 карты — 10 карт" in tab.verdict.text(), tab.verdict.text()
+assert "поднимите слоты" in tab.notes.text()
+states = [tab.table.item(row, 5).text() for row in range(tab.table.rowCount())]
+assert states == ["ITL не измерен — пропускается", "ёмкость реплики", "очередь"], states
+ok("свежий прогон: 5 реплик по 2 карты на 5 запросов/с, упор в слоты, ступени размечены")
+
+tab.ttft_limit.setValue(0.8)
+assert "Даже один пользователь" in tab.verdict.text(), tab.verdict.text()
+assert len(tab.chart.steps) == 3 and abs(tab.chart.limit_ms - (15 - 0.8) / 300 * 1000) < 0.001
+assert not tab.chart.grab().isNull()
+tab.ttft_limit.setValue(2.0)
+ok("поле меняется — ответ пересчитывается сразу")
+
+ladder_config = RunConfig(inference="vLLM", model="nvidia/Qwen3.6-35B-A3B-NVFP4",
+                          base_url="http://10.10.1.32:8000/v1", run_id=ladder_run.run_id,
+                          description="лестница для калькулятора")
+ladder_pk = db.save_run(ladder_config, ladder_run.flat_metrics(), ladder_run,
+                        timestamp="2026-10-30 12:01:00")
+tab.set_current_run(None)
+window.tab_widget.setCurrentIndex(capacity_index)
+assert tab.source_combo.count() == 1 and tab.source_combo.itemText(0).startswith(f"№{ladder_pk}"), \
+    [tab.source_combo.itemText(i) for i in range(tab.source_combo.count())]
+assert "10 карт" in tab.verdict.text()
+window.tab_widget.setCurrentIndex(1)
+ok("прогон из истории поднимается из базы; список перечитывается при открытии вкладки")
+
+
 print("Настройки")
 
 window.transport_combo.setCurrentIndex(window.transport_combo.findData(MODE_LOCAL))

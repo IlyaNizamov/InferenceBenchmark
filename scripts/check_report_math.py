@@ -232,6 +232,41 @@ assert "Деградация относительно короткого кон�
     f"сводного графика деградации нет: {context_charts}"
 ok("деградация по контексту: " + ", ".join(context_charts))
 
+# Лестница длин промпта показывает не только прямую регрессии, но и то, как
+# скорость чтения входа держится от ступени к ступени: сводное число её
+# усредняет, а проседание на длинном промпте видно только поступенчато
+latency_blocks = [block for section in report.sections
+                  if section.anchor == "latency" for block in section.blocks]
+segment_chart = [block for block in latency_blocks
+                 if isinstance(block, Chart)
+                 and block.title == "Скорость чтения входа по ступеням"]
+assert segment_chart, ("графика скорости по ступеням нет: "
+                       f"{[b.title for b in latency_blocks if isinstance(b, Chart)]}")
+assert segment_chart[0].better == BETTER_UP, "чтение входа: больше — лучше"
+segment_points = segment_chart[0].series[0].points
+assert len(segment_points) == 3,     f"ступеней со скоростью {len(segment_points)}, у нижней отрезка нет"
+assert min(x for x, _ in segment_points) > 476,     "нижняя ступень лестницы на график скорости попасть не может"
+ok(f"скорость по ступеням: {len(segment_points)} отрезка из четырёх точек, "
+   f"{min(y for _, y in segment_points):.0f}…{max(y for _, y in segment_points):.0f} ток/сек")
+
+steps = [block for block in latency_blocks
+         if isinstance(block, Table) and block.title == "Ступени лестницы"]
+assert steps, "таблицы ступеней в разделе латентности нет"
+assert len(steps[0].rows) == 4, f"строк в таблице ступеней {len(steps[0].rows)}"
+assert steps[0].rows[0][3].text == "—",     "у нижней ступени скорость отрезка обязана быть прочерком"
+assert [cell.text for cell in steps[0].rows[0]][:2] == ["476", "0.462"],     "первая строка таблицы обязана повторять нижнюю ступень лестницы"
+ok(f"таблица ступеней: {', '.join(steps[0].columns)}")
+
+# Ступень, куда движок всё же переиспользовал KV, обязана быть видна: её TTFT
+# занижен, а скорость на её отрезке — завышена
+report_b = build_report(SAMPLE_B)
+polluted = [block for section in report_b.sections
+            if section.anchor == "latency" for block in section.blocks
+            if isinstance(block, Table) and block.title == "Ступени лестницы"][0]
+marked = [row for row in polluted.rows if row[4].text != "—"]
+assert len(marked) == 1 and marked[0][4].color,     "попадание в кэш обязано быть помечено цветом в колонке кэша"
+ok(f"ступень с кэшем помечена: {marked[0][0].text} ток., из кэша {marked[0][4].text}")
+
 values = flat_metrics(SAMPLE)
 assert values["prefill_tps"] == 2190.0 and values["context_verified"] == 65536
 ok("плоские метрики собираются из тестов без участия runner")

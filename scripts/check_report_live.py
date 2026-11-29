@@ -18,6 +18,7 @@
     .venv/Scripts/python.exe scripts/check_report_live.py
 """
 
+import argparse
 import shutil
 import socket
 import subprocess
@@ -69,33 +70,47 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def wait_ready(port: int, timeout: float = 20.0):
+def wait_ready(port: int, process, timeout: float = 20.0):
     """
     Ждёт, пока браузер поднимет протокол отладки
 
-    Обращение идёт на `localhost`: на `127.0.0.1` тот же порт отвечает
-    четырёхсотчетвёртой — браузер сверяет заголовок Host.
+    Порт выделен на IPv4 loopback. Запрос идёт туда же, без разрешения localhost через IPv6.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if process.poll() not in (None, 0):
+            raise RuntimeError(f"Браузер завершился до открытия порта, код {process.returncode}")
         try:
-            with urlopen(f"http://localhost:{port}/json/version", timeout=1):
+            with urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1):
                 return
         except (URLError, OSError):
             time.sleep(0.3)
-    raise SystemExit("браузер не поднял протокол отладки за отведённое время")
+    raise RuntimeError("Браузер не поднял протокол отладки за отведённое время")
 
 
 def main() -> int:
     if not shutil.which("node"):
         raise SystemExit("Node не найден: диалог по протоколу вести нечем")
 
-    browser = find_browser()
+    parser = argparse.ArgumentParser(description="Проверка страницы отчёта в Chrome/Chromium или Edge")
+    parser.add_argument("--browser", type=Path, help="Путь к двоичному файлу браузера")
+    browser = parser.parse_args().browser or find_browser()
     port = free_port()
     temp = Path(tempfile.mkdtemp(prefix="benchmark-report-live-"))
     page = temp / "report.html"
 
-    report = build_report(SAMPLE, params={"description": "живая проверка"})
+    # На полке двум батчам соответствует одна суммарная скорость, но разная
+    # задержка. Подсказка должна дать прочитать обе точки, включая очередь.
+    capacity = {"status": "ok", "details": {"curve": [
+        {"concurrency": 1, "attempted": 2, "aggregate_tps": 101.0,
+         "itl_p95": 0.01, "ttft_p95": 0.1},
+        {"concurrency": 2, "attempted": 4, "aggregate_tps": 202.0,
+         "itl_p95": 0.02, "ttft_p95": 0.1},
+        {"concurrency": 4, "attempted": 8, "aggregate_tps": 202.0,
+         "itl_p95": 0.0403, "ttft_p95": 1.2, "over_slots": True},
+    ]}}
+    sample = {**SAMPLE, "tests": {**SAMPLE["tests"], "concurrency": capacity}}
+    report = build_report(sample, params={"description": "живая проверка"})
     page.write_text(render_page(report, footer="живая проверка"),
                     encoding="utf-8")
 
@@ -121,18 +136,26 @@ def main() -> int:
           f"{len(compare.read_text(encoding='utf-8')) // 1024} КБ; "
           f"{browser.name} без окна на порту {port}", flush=True)
 
-    process = subprocess.Popen([
-        str(browser),
-        "--headless=new",
-        "--disable-gpu",
-        f"--remote-debugging-port={port}",
-        f"--user-data-dir={temp / 'profile'}",
-        "--window-size=1400,1000",
-        page.as_uri(),
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    browser_log = temp / "browser.log"
+    with browser_log.open("wb") as errors:
+        process = subprocess.Popen([
+            str(browser),
+            "--headless=new",
+            "--disable-gpu",
+            "--enable-logging=stderr",
+            "--no-first-run",
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={temp / 'profile'}",
+            "--window-size=1400,1000",
+            page.as_uri(),
+        ], stdout=subprocess.DEVNULL, stderr=errors)
 
     try:
-        wait_ready(port)
+        try:
+            wait_ready(port, process)
+        except RuntimeError as exc:
+            diagnostic = browser_log.read_text(encoding="utf-8", errors="replace")
+            raise SystemExit(f"{exc}\n{diagnostic[-1500:]}") from exc
         talk = subprocess.run(
             ["node", str(Path(__file__).resolve().parent / "check_report_live.mjs"),
              str(port), page.name, compare.name],

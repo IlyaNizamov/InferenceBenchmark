@@ -45,9 +45,11 @@ from pydantic import ValidationError  # noqa: E402
 
 from service.engine_log import (  # noqa: E402
     LogRing,
+    LogTail,
     blocking_warnings,
     parse_prompt_eval,
     parse_warning,
+    parse_warnings,
     prompt_evals,
 )
 from service.engine_process import EngineProcess, ReadyReport  # noqa: E402
@@ -295,6 +297,25 @@ for line, kind, blocking, value in SAMPLES:
 ok(f"все {len(SAMPLES)} строк из таблицы плана разобраны в структурированный "
    "список с пометкой блокирующих")
 
+# Сборка b10669 печатает обе величины одной строкой — и правило «одна
+# строка, одна находка» потеряло бы вторую молча. Строка настоящая, снята
+# с llama.cpp b10669-6c5afc86a вместе с временной меткой и префиксом
+together = parse_warnings(
+    "0.00.235.771 I srv         init: initializing, n_slots = 1, "
+    "n_ctx_slot = 262144, kv_unified = 'true'", index=1, moment=1.0)
+assert [(w.kind, w.value) for w in together] == [
+    ("slots", 1), ("ctx_slot", 262144)], [(w.kind, w.value) for w in together]
+ok("обе величины из одной строки разобраны по отдельности: формат лога "
+   "движка меняется между сборками, и объединение строк не имеет права "
+   "терять число")
+
+# Поломка в строке главнее числа: движок, который упал, важнее его слотов
+mixed = parse_warnings("error loading model: n_slots = 4", index=1, moment=1.0)
+assert [w.kind for w in mixed] == ["model_load_error", "slots"], mixed
+assert parse_warning("error loading model: n_slots = 4").kind == "model_load_error"
+ok("поломка идёт впереди факта, а одна строка не превращается в два "
+   "сообщения об одном и том же событии")
+
 healthy = parse_warning("srv    init: initializing slots, n_slots = 1")
 assert healthy is not None and healthy.kind == "slots"
 assert healthy.blocking is False, "один слот — норма, а не поломка"
@@ -375,6 +396,178 @@ ok(f"из вырезки достаны тайминги префилла сам
 assert len(marks.warnings(before)) == 1, marks.warnings(before)
 assert marks.warnings(first) == [], "предупреждения чужого запуска не наследуются"
 ok("предупреждения отсекаются по номеру строки: запуск не видит лога предыдущего")
+
+
+print("Раскладка весов по устройствам")
+
+# Настоящие строки llama.cpp, формат из `llama-model.cpp`: `offloaded %d/%d
+# layers to GPU` и `%12s model buffer size = %8.2f MiB`. Случай — гибридный
+# запуск MoE: `-ngl 999` вместе с переносом экспертов в ОЗУ
+MOE_LOG = [
+    "load_tensors: offloading 48 repeating layers to GPU",
+    "load_tensors: offloaded 49/49 layers to GPU",
+    "load_tensors:        CUDA0 model buffer size =  9216.00 MiB",
+    "load_tensors:   CPU_Mapped model buffer size = 27648.00 MiB",
+    "tensor blk.0.ffn_up_exps.weight (168 MiB Q4_K) buffer type overridden to CPU",
+    "tensor blk.1.ffn_up_exps.weight (168 MiB Q4_K) buffer type overridden to CPU",
+]
+
+ring = LogRing(capacity=100)
+for line in MOE_LOG:
+    ring.append(line)
+placement = ring.placement()
+
+assert placement.known, placement.to_dict()
+assert (placement.layers_offloaded, placement.layers_total) == (49, 49), placement
+assert placement.buffers_mb == {"CUDA0": 9216.0, "CPU_Mapped": 27648.0}, placement.buffers_mb
+assert placement.overridden == 2, placement.overridden
+assert abs(placement.gpu_share - 0.25) < 1e-6, placement.gpu_share
+ok(f"раскладка прочитана из лога загрузки: слоёв {placement.layers_offloaded}/"
+   f"{placement.layers_total}, весов на картах {placement.gpu_share * 100:.0f}%")
+
+# Главное свойство: по строке про слои гибридный запуск неотличим от полного,
+# и отвечать на вопрос «сколько на GPU» числом слоёв нельзя
+assert placement.hybrid, "три четверти весов в ОЗУ — это гибридный запуск"
+assert "по тензорам, а не по слоям" in placement.summary, placement.summary
+ok("«все слои на GPU» при весах в ОЗУ помечено прямым текстом: при `-ngl 999` "
+   "строка про слои описывает флаг, а не раскладку")
+
+# Веса, разложенные по нескольким файлам GGUF, дают несколько буферов
+# с одним именем: строка печатается по буферу, а не по устройству. Строки
+# настоящие, с запуска Qwen3.8-Flash-Next (3 файла, 3 карты) на b10669
+shards = LogRing(capacity=100)
+for line in ("0.37.960.785 I load_tensors: offloaded 49/49 layers to GPU",
+             "0.37.960.790 I load_tensors:   CPU_Mapped model buffer size = 28110.09 MiB",
+             "0.37.960.790 I load_tensors:   CPU_Mapped model buffer size = 15601.35 MiB",
+             "0.37.960.791 I load_tensors:        CUDA0 model buffer size = 20072.40 MiB",
+             "0.37.960.791 I load_tensors:        CUDA1 model buffer size = 12271.92 MiB",
+             "0.37.960.792 I load_tensors:        CUDA2 model buffer size = 11351.15 MiB"):
+    shards.append(line)
+many = shards.placement()
+assert abs(many.host_mb - 43711.44) < 0.01, many.buffers_mb
+assert abs(many.device_mb - 43695.47) < 0.01, many.buffers_mb
+assert abs(many.gpu_share - 0.4999) < 1e-3, many.gpu_share
+ok(f"буферы с одним именем сложены, а не перекрыты: в ОЗУ {many.host_mb:.0f} МиБ "
+   f"из двух строк, а не {15601.35:.0f} из последней — иначе доля ОЗУ занижена втрое")
+
+full = LogRing(capacity=100)
+for line in ("load_tensors: offloaded 49/49 layers to GPU",
+             "load_tensors:        CUDA0 model buffer size = 36000.00 MiB",
+             "load_tensors:   CPU_Mapped model buffer size =   210.00 MiB"):
+    full.append(line)
+whole = full.placement()
+assert not whole.hybrid, whole.to_dict()
+assert "по тензорам" not in whole.summary, whole.summary
+ok("модель, целиком уехавшая на карту, гибридной не считается: буфер "
+   "эмбеддингов в ОЗУ есть у любого запуска")
+
+# Закреплённая память хоста — это ОЗУ, а не видеопамять, как бы ни называлась
+host = LogRing(capacity=10)
+host.append("load_tensors:    CUDA_Host model buffer size =  4096.00 MiB")
+host.append("load_tensors:        CUDA0 model buffer size =  4096.00 MiB")
+assert abs(host.placement().gpu_share - 0.5) < 1e-6, host.placement().to_dict()
+ok("`CUDA_Host` посчитан памятью хоста, а не карты: имя начинается с CUDA, "
+   "а веса лежат в ОЗУ")
+
+empty = LogRing(capacity=10)
+empty.append("slot update_slots: kv cache rm [0, end)")
+assert not empty.placement().known and empty.placement().summary == ""
+ok("лог без строк загрузки даёт пустую раскладку, а не нули: «неизвестно» "
+   "и «ничего на карте» — разные ответы")
+
+# Цвета: движок красит вывод, когда его запустили из терминала, и те же байты
+# уезжают в файл лога
+colored = LogRing(capacity=10)
+colored.append("\x1b[0mload_tensors: offloaded \x1b[33m40\x1b[0m/49 layers to GPU")
+assert colored.placement().layers_offloaded == 40, colored.placement().to_dict()
+assert "\x1b" not in colored.tail(1)[0].text, colored.tail(1)[0].text
+ok("раскраска вычищена: цветная строка разбирается так же, как обычная")
+
+restarted = LogRing(capacity=100)
+restarted.append("load_tensors:        CUDA0 model buffer size =  1000.00 MiB")
+boundary = restarted.total
+restarted.append("load_tensors:        CUDA0 model buffer size =  2000.00 MiB")
+assert restarted.placement(boundary).buffers_mb == {"CUDA0": 2000.0}, \
+    restarted.placement(boundary).to_dict()
+ok("раскладка отсекается по номеру строки: буферы прошлого запуска "
+   "не перекрывают буферы текущего")
+
+
+print("Дочитывание файла лога чужого движка")
+
+with tempfile.TemporaryDirectory() as folder:
+    path = os.path.join(folder, "engine.log")
+    ring = LogRing(capacity=100)
+    tail = LogTail(path, ring, poll_s=0.01)
+
+    # Обычный порядок: сервис подняли первым, движка ещё нет
+    assert tail.read_available() == 0 and not tail.opened
+    ok("отсутствие файла лога ошибкой не считается: движок поднимают "
+       "после сервиса, и тейлер молча ждёт")
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("build: 10446 (abc1234)\nload_tensors: offloaded 49/49 layers to GPU\n")
+        f.flush()
+    assert tail.read_available() == 2, ring.total
+    assert tail.opened and ring.tail(1)[0].text.endswith("layers to GPU")
+    ok("строки из файла попали в кольцевой буфер и разобраны тем же кодом, "
+       "что и stdout своего процесса")
+
+    # Строка, дописанная по частям: половину разбирать нельзя
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("load_tensors:        CUDA0 model buffer size =  9216.00")
+        f.flush()
+    assert tail.read_available() == 0, "незавершённая строка не отдаётся"
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(" MiB\n")
+        f.flush()
+    assert tail.read_available() == 1, ring.total
+    assert ring.placement().buffers_mb == {"CUDA0": 9216.0}, ring.placement().to_dict()
+    ok("строка, дописанная движком по частям, собрана целиком и разобрана "
+       "один раз, а не половинами")
+
+    # Перезапуск движка: llama.cpp открывает файл лога через fopen(path, "w")
+    # и обнуляет его. Тейлер, помнящий только позицию, замолчал бы навсегда
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("load_tensors:        CUDA0 model buffer size = 36000.00 MiB\n")
+        f.flush()
+    read = tail.read_available()
+    assert read >= 1, read
+    assert tail.restarts == 1, tail.restarts
+    fresh = ring.placement(tail.log_index_at_start)
+    assert fresh.buffers_mb == {"CUDA0": 36000.0}, fresh.to_dict()
+    ok(f"обнуление файла при перезапуске движка замечено ({tail.restarts}), "
+       "чтение продолжено с начала, раскладка взята от нового запуска")
+
+    # Ротация: файл подменили, а не обнулили — размер может и вырасти
+    os.replace(path, os.path.join(folder, "engine.log.1"))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("load_tensors: offloaded 20/49 layers to GPU\n"
+                "load_tensors:        CUDA0 model buffer size =  4000.00 MiB\n"
+                "load_tensors:   CPU_Mapped model buffer size = 32000.00 MiB\n")
+        f.flush()
+    tail.read_available()
+    assert tail.restarts == 2, tail.restarts
+    rotated = ring.placement(tail.log_index_at_start)
+    assert rotated.layers_offloaded == 20 and rotated.hybrid, rotated.to_dict()
+    ok("подмена файла ротацией отличена от дозаписи по паре «устройство, инод»")
+
+    # Поток: то же самое, но без ручных вызовов
+    live = LogRing(capacity=100)
+    follower = LogTail(path, live, poll_s=0.01)
+    follower.start()
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("srv    init: initializing slots, n_slots = 4\n")
+        f.flush()
+    deadline = time.time() + 5.0
+    while time.time() < deadline and not live.warnings():
+        time.sleep(0.02)
+    follower.stop()
+    assert [w.kind for w in live.warnings()] == ["slots"], live.warnings()
+    assert live.warnings()[0].blocking, "четыре слота — та самая поломка замера"
+    assert not follower.alive, "поток обязан остановиться по просьбе"
+    ok("поток чтения подхватывает дописанные строки на ходу и останавливается "
+       "по `stop`: разбор предупреждений тот же самый")
 
 
 print("Невалидность конфигурации")

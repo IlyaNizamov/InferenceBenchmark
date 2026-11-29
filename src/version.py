@@ -5,4 +5,4 @@
 поднять здесь и в `pyproject.toml` — порядок шагов описан в RELEASING.md.
 """
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

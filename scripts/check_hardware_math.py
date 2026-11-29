@@ -901,4 +901,74 @@ ok(f"без установленной читалки сказано, чего �
 
 
 print()
+print("Заметки: факт о стенде против инструкции его владельцу")
+
+# Заметки паспорта бывают двух родов, и путать их нельзя. «Тайминги ОЗУ
+# неизвестны: модуль работает на 3266 MT/s, а в SPD такого профиля нет» —
+# факт о машине, он объясняет пустое поле и уместен где угодно. «Нужна копия
+# core/umc.py в /usr/local/sbin и правило sudoers на …» — записка владельцу
+# стенда: она называет пути его машины и никому, кроме него, не адресована.
+# Портал публикует снимок целиком, и вторая на витрине оказалась зря
+from core.hardware import (  # noqa: E402
+    SetupNote,
+    read_dmidecode,
+    read_spd_dumps,
+    split_notes,
+)
+
+assert isinstance(SetupNote("нужен modprobe ee1004"), str),     "заметка о настройке остаётся обычной строкой: её печатают и склеивают наравне"
+ok("заметка о настройке — строка, а не отдельный тип для потребителей")
+
+facts, setup = split_notes([
+    "DIMM_A1: тайминги ОЗУ неизвестны: модуль работает на 3266 MT/s",
+    SetupNote("нужно правило sudoers на команду «dmidecode»"),
+    "объём ОЗУ не прочитан: /proc/meminfo недоступен",
+])
+assert facts == ["DIMM_A1: тайминги ОЗУ неизвестны: модуль работает на 3266 MT/s",
+                 "объём ОЗУ не прочитан: /proc/meminfo недоступен"], facts
+assert setup == ["нужно правило sudoers на команду «dmidecode»"], setup
+ok("раскладка разводит факты и инструкции по своим спискам")
+
+assert split_notes([]) == ([], [])
+ok("пустой список раскладывается в два пустых")
+
+# Источники: заметку помечает тот, кто её пишет. Проверять готовый текст
+# поиском подстрок нельзя — «sudoers» встречается и в объяснении, и в тексте
+# самой инструкции, а формулировки правятся
+_, dmi_note = read_dmidecode()
+assert isinstance(dmi_note, SetupNote),     f"нехватка прав на dmidecode — записка владельцу стенда: {dmi_note!r}"
+ok("dmidecode: заметка о нехватке прав помечена как инструкция")
+
+_, spd_note = read_spd_dumps()
+assert not spd_note or isinstance(spd_note, SetupNote),     f"нехватка драйвера SPD — тоже записка владельцу: {spd_note!r}"
+ok("SPD: заметка о недостающем драйвере помечена как инструкция")
+
+# `core/umc.py` про пометку не знает намеренно — он работает и самостоятельной
+# читалкой под sudo, где ничего, кроме стандартной библиотеки, нет. Значит
+# пометить обязан тот, кто зовёт: подменяем чтение и смотрим, что вернулось
+import core.hardware as hardware_module  # noqa: E402
+
+original_read = hardware_module.read_controller_timings
+hardware_module.read_controller_timings = lambda kind: (
+    None, "тайминги из контроллера памяти не прочитаны: нужно правило sudoers")
+try:
+    controller_notes = apply_controller_timings(Memory(total_mb=65536))
+finally:
+    hardware_module.read_controller_timings = original_read
+
+assert controller_notes and all(isinstance(note, SetupNote) for note in controller_notes),     f"нехватка читалки регистров — инструкция, а не факт: {controller_notes}"
+ok("контроллер памяти: заметка про sudoers помечена как инструкция")
+
+# Паспорт держит их порознь и отдаёт порознь: срез на границе портала иначе
+# пришлось бы делать поиском по тексту
+passport = Hardware()
+passport.notes.append("объём ОЗУ не прочитан")
+passport.setup_notes.append("нужен modprobe ee1004")
+snapshot = passport.to_dict()
+assert snapshot["notes"] == ["объём ОЗУ не прочитан"], snapshot["notes"]
+assert snapshot["setup_notes"] == ["нужен modprobe ee1004"], snapshot["setup_notes"]
+ok("паспорт отдаёт оба списка раздельно")
+
+
+print()
 print(f"Все проверки пройдены: {checks}")

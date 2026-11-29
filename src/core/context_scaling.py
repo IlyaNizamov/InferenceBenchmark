@@ -55,7 +55,7 @@ from core.haystack import (
     build_haystack,
     needle_found,
 )
-from core.prefill import anti_cache_marker
+from core.prefill import anti_cache_marker, segment_tps
 from core.sampling import SamplingProfile
 from core.streaming import StreamClient, StreamOptions, StreamResult
 
@@ -372,15 +372,12 @@ def segment_prefill_tps(previous: "ContextPoint",
     данных даёт монотонное 2052 → 2091 → 1625 → 1049 — настоящую деградацию.
 
     У первой точки отрезка нет, поэтому её скорость остаётся пустой.
+
+    Сама арифметика живёт в `core.prefill`: там же по ней считаются ступени
+    лестницы длин промпта, и разъезжаться этим двум формулам нельзя.
     """
-    if previous.ttft is None or current.ttft is None:
-        return None
-    delta_tokens = current.prompt_tokens - previous.prompt_tokens
-    delta_time = current.ttft - previous.ttft
-    if delta_tokens <= 0 or delta_time <= 0:
-        # Точки совпали по длине или время не выросло — отрезок ничего не мерит
-        return None
-    return delta_tokens / delta_time
+    return segment_tps(previous.prompt_tokens, previous.ttft,
+                       current.prompt_tokens, current.ttft)
 
 
 def estimate_point_seconds(target: int, points: Sequence[ContextPoint],

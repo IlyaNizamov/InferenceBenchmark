@@ -40,6 +40,7 @@ from urllib.parse import urlparse
 import requests
 
 from core.engine_info import EngineInfo, read_engine_info, root_url
+from core.launch_flags import parse_launch
 from core.hardware import Hardware, collect_hardware
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,12 @@ class Environment:
     engine_slots: Optional[int] = None
     engine_context_source: str = ""
     engine_props: Dict[str, object] = field(default_factory=dict)
+    # KV-кэш и спекулятивный декодинг, как их описал движок в `/metrics`.
+    # Оба меняют числа замера: прогон с fp8-кэшем и прогон с fp16 или
+    # со спекуляцией и без неё класть на один график без пометки нельзя.
+    # Пустой словарь — движок не сказал, а не «выключено»
+    engine_kv_cache: Dict[str, object] = field(default_factory=dict)
+    engine_spec_decode: Dict[str, object] = field(default_factory=dict)
     # Модель и квантование так, как их назвал сам движок. Пустая строка —
     # «снять не удалось»; подставлять сюда введённое руками нельзя, иначе
     # факт станет неотличим от ошибки в поле формы
@@ -179,6 +186,8 @@ class Environment:
             "engine_slots": self.engine_slots,
             "engine_context_source": self.engine_context_source,
             "engine_props": dict(self.engine_props),
+            "engine_kv_cache": dict(self.engine_kv_cache),
+            "engine_spec_decode": dict(self.engine_spec_decode),
             "engine_model": self.engine_model,
             "engine_quantization": self.engine_quantization,
             "engine_local": self.engine_local,
@@ -489,6 +498,15 @@ def read_engine_command(base_url: str) -> Tuple[str, str]:
         return "", f"/proc/{pid}/cmdline недоступен: не хватает прав"
 
     parts = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+    if parts and os.path.basename(parts[0]) == "ollama":
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as stream:
+                variables = stream.read().split(b"\0")
+            for value in variables:
+                if re.fullmatch(rb"OLLAMA_(?:KV_CACHE_TYPE=[a-zA-Z0-9_]+|NUM_PARALLEL=[0-9]+)", value):
+                    parts.insert(0, value.decode("ascii"))
+        except OSError:
+            pass
     return " ".join(parts), ""
 
 
@@ -500,6 +518,9 @@ GENERIC_SERVERS = frozenset({
     "uvicorn", "gunicorn", "hypercorn", "granian", "daphne", "waitress",
     "werkzeug", "nginx", "apache", "openresty", "caddy", "envoy",
     "istio-envoy", "cloudflare", "litespeed", "python",
+    # http.server из стандартной библиотеки: «BaseHTTP/0.6 Python/3.12.15».
+    # Так отвечает Strata — и это версия Python, а не движка
+    "basehttp",
 })
 
 
@@ -697,7 +718,7 @@ def read_engine_props(base_url: str) -> Dict[str, object]:
 
     props: Dict[str, object] = {}
     for key in ("model_alias", "model_path", "model_ftype", "total_slots",
-                "chat_template_kwargs", "build_info"):
+                "chat_template_kwargs", "build_info", "model_size"):
         if key in data:
             props[key] = data[key]
 
@@ -868,7 +889,7 @@ def _facts_from_props(props: Dict[str, object]) -> Tuple[str, str]:
     return name, quantization
 
 
-def _facts_from_models(base_url: str, api_key: str, model: str) -> Tuple[str, str]:
+def _facts_from_models(base_url: str, api_key: str, model: str, props=None) -> Tuple[str, str]:
     """
     Имя и квантование из `/v1/models` — так отвечают vLLM и SGLang
 
@@ -891,6 +912,11 @@ def _facts_from_models(base_url: str, api_key: str, model: str) -> Tuple[str, st
         return "", ""
 
     name = str(chosen.get("id") or "").strip()
+    meta = chosen.get("meta")
+    if props is not None and isinstance(meta, dict) and (len(entries) == 1 or name == model):
+        size = meta.get("size")
+        if type(size) is int and size > 0:
+            props.setdefault("model_size", size)
     quantization = ""
     for key in ("quantization", "quantization_method", "quant_method"):
         value = chosen.get(key)
@@ -948,8 +974,8 @@ def read_model_facts(base_url: str, api_key: str = "local", model: str = "",
 
     name, quantization = _facts_from_props(props or {})
 
-    if not name or not quantization:
-        other_name, other_quantization = _facts_from_models(base_url, api_key, model)
+    if not name or not quantization or (props and not props.get("model_size")):
+        other_name, other_quantization = _facts_from_models(base_url, api_key, model, props)
         name = name or other_name
         quantization = quantization or other_quantization
 
@@ -1235,10 +1261,26 @@ def collect_environment(base_url: str, api_key: str = "local", model: str = "",
                          "а карты этой к его замеру отношения не имеют")
 
     # Параметры движка читает план 03 — второго такого чтения быть не должно
-    info = engine_info or read_engine_info(base_url, api_key, model)
+    env.engine_command, command_note = read_engine_command(base_url)
+    if command_note:
+        env.notes.append(command_note)
+    dtype = parse_launch(env.engine_command).kv_cache_dtype
+    info = engine_info or read_engine_info(base_url, api_key, model, **({"kv_dtype": dtype} if dtype else {}))
     env.engine_context_limit = info.context_limit
     env.engine_slots = info.slots
     env.engine_context_source = info.source
+    if info.kv_cache:
+        env.engine_kv_cache = info.kv_cache.to_dict()
+    if info.spec_decode:
+        # Только конфигурация: накопленные счётчики — это статистика чужого
+        # трафика на машине, а снимок окружения уходит на публичный портал.
+        # Долю принятых на своих запросах лестница параллельности считает
+        # по разности снимков и кладёт в свои детали
+        env.engine_spec_decode = {
+            "enabled": True,
+            "draft_length": info.spec_decode.draft_length,
+            "source": "/metrics → vllm:spec_decode_*",
+        }
     if not info.known and info.tried:
         env.notes.append("потолок контекста не прочитан: " + "; ".join(info.tried))
 
@@ -1249,9 +1291,6 @@ def collect_environment(base_url: str, api_key: str = "local", model: str = "",
     build = env.engine_props.get("build_info")
     # Командную строку читаем до опроса: по ней движок узнаётся вернее всего,
     # и она же остаётся последним доводом, когда справочные пути молчат
-    env.engine_command, command_note = read_engine_command(base_url)
-    if command_note:
-        env.notes.append(command_note)
 
     # У vLLM, Ollama и SGLang номер версии лежит в своём эндпоинте, а `/props`
     # нет вовсе — и заголовок `Server` от их веб-слоя даёт «uvicorn». Тем же

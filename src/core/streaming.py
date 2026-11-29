@@ -36,6 +36,7 @@ from typing import Dict, List, Optional
 
 import requests
 
+from core.metrics import percentile
 from core.sampling import DEFAULT_SEED as _DEFAULT_SEED
 from core.sampling import SamplingProfile, engine_defaults
 
@@ -94,6 +95,39 @@ class StreamResult:
     # `timings`). Справочная величина: у vLLM и SGLang их нет
     server_prompt_n: Optional[int] = None
     server_prompt_ms: Optional[float] = None
+    # Метка времени каждого чанка с рассуждением, текстом или вызовом
+    # инструмента — секунды от начала запроса, ровно там, где растёт `chunks`.
+    # Из них считается время между токенами (ITL) внутри ответа. Сами метки
+    # в детали теста не кладутся: на потолке ответа их тысячи, нужны только
+    # перцентили
+    token_times: List[float] = field(default_factory=list)
+
+    @property
+    def itl(self) -> List[float]:
+        """
+        Интервалы между соседними чанками, секунды
+
+        Первый интервал — от начала запроса до первого чанка — это TTFT,
+        а не ITL, поэтому отсчёт идёт со второй метки. Чанк не обязательно
+        токен: vLLM под нагрузкой склеивает несколько, и тогда интервал
+        длиннее потокенного — см. `tokens_per_chunk`
+        """
+        times = self.token_times
+        return [later - earlier for earlier, later in zip(times, times[1:])]
+
+    @property
+    def tokens_per_chunk(self) -> Optional[float]:
+        """Выходных токенов на чанк; заметно больше единицы — ITL «по чанкам»"""
+        if not self.chunks or not self.completion_tokens:
+            return None
+        return self.completion_tokens / self.chunks
+
+    def itl_percentile(self, p: float) -> Optional[float]:
+        """Перцентиль ITL в секундах; None, если интервалов нет вовсе"""
+        intervals = self.itl
+        if not intervals:
+            return None
+        return percentile(intervals, p)
 
     @property
     def server_prefill_tps(self) -> Optional[float]:
@@ -314,9 +348,11 @@ class StreamClient:
                     result.ttft_visible = time.perf_counter() - start
 
             if reasoning or content or tools:
+                now = time.perf_counter() - start
                 result.chunks += 1
+                result.token_times.append(now)
                 if result.ttft is None:
-                    result.ttft = time.perf_counter() - start
+                    result.ttft = now
 
             if choice.get("finish_reason"):
                 result.finish_reason = choice["finish_reason"]

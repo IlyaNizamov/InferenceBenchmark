@@ -58,20 +58,27 @@ with db.session(DB) as conn:
     tables = {row["name"] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table'")}
     version_columns = db.table_columns(conn, "ref_inference_versions")
-    named_columns = db.table_columns(conn, "ref_models")
+    named_columns = db.table_columns(conn, "ref_gpu_models")
+    model_columns = db.table_columns(conn, "ref_models")
 
-expected = {"ref_inferences", "ref_models", "ref_inference_versions",
-            "ref_gpu_models"}
+expected = {"ref_inferences", "ref_base_models", "ref_models",
+            "ref_inference_versions", "ref_gpu_models"}
 assert expected <= tables, tables
-ok(f"четыре таблицы справочников созданы рядом с прогонами: "
+ok(f"пять таблиц справочников созданы рядом с прогонами: "
    f"{', '.join(sorted(expected))}")
 
 assert named_columns == ["id", "name", "portal_id", "created_at"], named_columns
 assert "inference_id" in version_columns and "portal_id" in version_columns
 ok("у каждой записи два номера порознь: локальный id и portal_id")
 
-assert ref.KINDS == (ref.KIND_INFERENCE, ref.KIND_MODEL, ref.KIND_VERSION,
-                     ref.KIND_GPU)
+# Сборка ссылается на базовую модель, а не повторяет её имя строкой:
+# опечатка в свободном тексте молча завела бы вторые веса
+assert model_columns == ["id", "name", "portal_id", "created_at",
+                         "base_model_id"], model_columns
+ok("у модели есть ссылка на базовую: base_model_id")
+
+assert ref.KINDS == (ref.KIND_INFERENCE, ref.KIND_BASE_MODEL, ref.KIND_MODEL,
+                     ref.KIND_VERSION, ref.KIND_GPU)
 ok(f"виды справочников объявлены: {', '.join(ref.KINDS)}")
 
 
@@ -148,8 +155,8 @@ print()
 print("Словарь справочников для окна")
 
 everything = ref.all_references(DB)
-assert set(everything) == {"models", "inference_types", "inference_versions",
-                           "gpu_models"}, everything.keys()
+assert set(everything) == {"models", "base_models", "inference_types",
+                           "inference_versions", "gpu_models"}, everything.keys()
 ok("ключи словаря те же, что у портального ApiDataManager")
 
 assert [item["name"] for item in everything["inference_types"]] \
@@ -296,6 +303,97 @@ ok("повторное слияние ничего не меняет — пор�
 assert ref.merge_portal({"inference_versions": [
     {"id": 777, "version": "неизвестно"}]}, DB) == {"added": 0, "linked": 0}
 ok("версия без движка с портала пропускается, а не заводится сиротой")
+
+
+print()
+print("Базовая модель у сборок")
+
+BASE_DB = TEMP / "base-models.db"
+
+# Три записи справочника — одни веса. Ради этого случая всё и заводилось:
+# витрина показывала бы три строки одной модели
+built = [ref.ensure_model(name, base_model="Qwen3.6-27B", path=BASE_DB)
+         for name in ("unsloth/Qwen3.6-27B-NVFP4", "nvidia/Qwen3.6-27B-NVFP4",
+                      "g0chu/Qwen3.6-27B-NVFP4-gguf")]
+bases = ref.base_models(BASE_DB)
+assert len(bases) == 1, bases
+assert {item["base_model"] for item in built} == {"Qwen3.6-27B"}, built
+assert len({item["base_model_id"] for item in built}) == 1
+ok("три сборки заведены на одну базовую модель, заведённую по названию")
+
+# Сборка без базовой — обычное состояние: движок сообщает имя сборки, а решает
+# человек. Из списка она выпасть не имеет права, соединение внешнее
+alone = ref.ensure_model("Qwen3.8-Flash-Next", path=BASE_DB)
+assert alone["base_model_id"] is None and alone["base_model"] is None, alone
+assert len(ref.models(BASE_DB)) == 4, ref.models(BASE_DB)
+ok("сборка без базовой модели остаётся в списке, а не пропадает из него")
+
+# Базовая проставляется только пустому полю — как и номер портала
+again = ref.ensure_model("unsloth/Qwen3.6-27B-NVFP4",
+                         base_model="Qwen3.5-9B", path=BASE_DB)
+assert again["base_model"] == "Qwen3.6-27B", again
+ok("ensure_model не переписывает уже заполненную базовую модель")
+
+# А человек переписывает: явной сменой, из вкладки «Справочники»
+other = ref.ensure_base_model("Qwen3.5-9B", path=BASE_DB)
+moved = ref.set_base_model(built[0]["id"], other["id"], BASE_DB)
+assert moved["base_model"] == "Qwen3.5-9B", moved
+back = ref.set_base_model(built[0]["id"], built[0]["base_model_id"], BASE_DB)
+assert back["base_model"] == "Qwen3.6-27B", back
+ok("set_base_model меняет базовую и снимает связь — это решение человека")
+
+dropped = ref.set_base_model(alone["id"], None, BASE_DB)
+assert dropped["base_model_id"] is None, dropped
+ok("связь снимается тем же вызовом, с None вместо номера")
+
+try:
+    ref.set_base_model(99999, other["id"], BASE_DB)
+except KeyError:
+    ok("смена базовой у несуществующей сборки отказывает")
+else:
+    fail("сборки с таким номером нет — менять нечего")
+
+# Удаление базовой модели уносит связь, но не сами сборки: на них ссылаются
+# прогоны, и исчезнуть вместе с базовой они не имеют права
+assert ref.delete(ref.KIND_BASE_MODEL, other["id"], BASE_DB) is True
+survivors = ref.models(BASE_DB)
+assert len(survivors) == 4, survivors
+assert all(item["base_model"] != "Qwen3.5-9B" for item in survivors), survivors
+ok("удаление базовой обнуляет ссылку, а сборки остаются на месте")
+
+# На портал модель уезжает вместе с номером своей базовой — локальный туда
+# попасть не должен, это чужая нумерация
+ref.mark_synced(ref.KIND_BASE_MODEL, built[0]["base_model_id"], 501, BASE_DB)
+waiting = ref.pending(BASE_DB)
+assert "base_models" in waiting, waiting.keys()
+model_row = next(item for item in waiting["models"]
+                 if item["name"] == "nvidia/Qwen3.6-27B-NVFP4")
+assert model_row["base_model_portal_id"] == 501, model_row
+assert model_row["base_model_id"] != 501, model_row
+ok("к отправке модель идёт с портальным номером базовой, а не с локальным")
+
+# Слияние: базовая приезжает с портала первой, сборка связывается по её
+# портальному номеру — имя базовой там мог поправить владелец
+FRESH = TEMP / "merge-base.db"
+ref.ensure_model("unsloth/Qwen3.8-27B-NVFP4", path=FRESH)
+merged = ref.merge_portal({
+    "base_models": [{"id": 900, "name": "Qwen3.8-27B"}],
+    "models": [{"id": 901, "name": "unsloth/Qwen3.8-27B-NVFP4", "base_model": 900}],
+}, FRESH)
+linked = ref.models(FRESH)[0]
+assert linked["base_model"] == "Qwen3.8-27B", linked
+assert linked["base_model_portal_id"] == 900, linked
+assert merged["added"] == 1, merged
+ok("сборка с портала связана с базовой по её портальному номеру")
+
+# Базовая, которой локально нет вовсе, связать сборку не может — но и ронять
+# слияние не должна: остальные записи важнее
+quiet = ref.merge_portal({
+    "models": [{"id": 902, "name": "Кто-то ещё", "base_model": 999}],
+}, FRESH)
+orphan = next(item for item in ref.models(FRESH) if item["name"] == "Кто-то ещё")
+assert orphan["base_model_id"] is None, orphan
+ok("неизвестная базовая с портала пропускается, сборка остаётся без неё")
 
 
 print()

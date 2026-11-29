@@ -33,6 +33,14 @@ from typing import Dict, List, Optional, Tuple
 
 import requests
 
+from core.engine_metrics import (
+    KvCacheFacts,
+    SpecDecodeFacts,
+    kv_cache_facts,
+    ollama_kv_facts,
+    read_metrics,
+    spec_decode_facts,
+)
 from core.sampling import SamplingProfile, engine_defaults, from_engine
 
 logger = logging.getLogger(__name__)
@@ -61,6 +69,11 @@ class EngineInfo:
     # Чем движок выбирает токен. Пустой профиль — не поломка, а обычный
     # случай: значения останутся за движком, и он подставит настройки модели
     sampling: SamplingProfile = field(default_factory=engine_defaults)
+    # KV-кэш и спекулятивный декодинг из `/metrics` — пока только у vLLM:
+    # по JSON он их не отдаёт ни по одному эндпоинту. None — движок не сказал,
+    # а не «выключено»
+    kv_cache: Optional[KvCacheFacts] = None
+    spec_decode: Optional[SpecDecodeFacts] = None
 
     @property
     def known(self) -> bool:
@@ -433,27 +446,52 @@ class EngineProbe:
                     "за ним: применятся значения из настроек модели")
         return engine_defaults()
 
-    def read(self) -> EngineInfo:
+    def read(self, kv_dtype: str = "") -> EngineInfo:
         """Перебирает источники и возвращает первый сработавший"""
         # Сэмплирование читается до потолка: перебор потолка останавливается
         # на первом сработавшем источнике, а настройки могут лежать в том,
         # до которого он не дошёл
         sampling = self.read_sampling()
+        facts = self._from_metrics()
+        limit, source = None, ""
         for probe in (self._from_props, self._from_models,
                       self._from_sglang, self._from_ollama):
             limit, source = probe()
             if limit:
                 logger.info("Потолок контекста прочитан у движка: %d ток. (%s)",
                             limit, source)
-                return EngineInfo(context_limit=limit, source=source,
-                                  slots=self.slots, sampling=sampling,
-                                  tried=list(self.tried))
+                break
+        else:
+            logger.warning("Потолок контекста прочитать не удалось (%s). Лестница длин "
+                           "пойдёт по бюджету времени, а метрика останется пустой",
+                           "; ".join(self.tried) or "источники не отвечают")
+        if not facts.get("kv_cache"):
+            kv = ollama_kv_facts(self._cache.get("/api/show") or {}, kv_dtype)
+            if kv:
+                facts["kv_cache"] = kv
+        return EngineInfo(context_limit=limit, source=source, slots=self.slots, sampling=sampling,
+                          tried=list(self.tried), **facts)
 
-        logger.warning("Потолок контекста прочитать не удалось (%s). Лестница длин "
-                       "пойдёт по бюджету времени, а метрика останется пустой",
-                       "; ".join(self.tried) or "источники не отвечают")
-        return EngineInfo(slots=self.slots, sampling=sampling,
-                          tried=list(self.tried))
+    def _from_metrics(self) -> Dict[str, object]:
+        """
+        KV-кэш и спекуляция из `/metrics`; движок без метрик — пустой словарь
+
+        Отсутствие метрик в список попыток не пишется: у llama.cpp `/metrics`
+        по умолчанию выключен (501), и это норма, а не причина пустого потолка
+        """
+        samples = read_metrics(self.root, session=self.session, timeout=self.timeout)
+        if not samples:
+            return {}
+        facts: Dict[str, object] = {
+            "kv_cache": kv_cache_facts(samples),
+            "spec_decode": spec_decode_facts(samples),
+        }
+        if facts["kv_cache"]:
+            logger.info("KV-кэш движка: %s", facts["kv_cache"].to_dict())
+        if facts["spec_decode"]:
+            logger.info("Спекулятивный декодинг включён: %s",
+                        facts["spec_decode"].to_dict())
+        return facts
 
     def close(self):
         """Закрывает HTTP-сессию"""
@@ -461,7 +499,7 @@ class EngineProbe:
 
 
 def read_engine_info(base_url: str, api_key: str = "local", model: str = "",
-                     timeout: float = DEFAULT_TIMEOUT) -> EngineInfo:
+                     timeout: float = DEFAULT_TIMEOUT, *, kv_dtype: str = "") -> EngineInfo:
     """
     Читает потолок контекста у движка; наружу не выпускает ни одного исключения
 
@@ -473,6 +511,6 @@ def read_engine_info(base_url: str, api_key: str = "local", model: str = "",
     """
     probe = EngineProbe(base_url, api_key, model, timeout)
     try:
-        return probe.read()
+        return probe.read(kv_dtype)
     finally:
         probe.close()

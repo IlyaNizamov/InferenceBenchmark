@@ -789,7 +789,24 @@ from core.memory_bench import (  # noqa: E402
     _run_round,
     measure_memory_bandwidth,
 )
-from service.serve import parse_args  # noqa: E402
+from service.serve import ANY_HOST, LOOPBACK_HOST, parse_args  # noqa: E402
+
+# Умолчание прослушки решает, виден ли сервис из сети. Сместится оно молча —
+# и либо порт закроется у всех, кто уже ходит к серверу, либо, наоборот,
+# откроется там, где его закрывали ключом. Проверка сторожевая: она про
+# договорённость с документацией, а не про поведение uvicorn
+args = parse_args(["--engine", "http://127.0.0.1:8000/v1"])
+assert args.host == ANY_HOST, args.host
+settings_host = ServiceSettings(engine_url="http://127.0.0.1:8000/v1",
+                                model="m").host
+assert settings_host == ANY_HOST, settings_host
+ok(f"по умолчанию сервис слушает {ANY_HOST}: он для того и стоит на машине "
+   f"с картами, чтобы к нему ходили с рабочей")
+
+args = parse_args(["--engine", "http://127.0.0.1:8000/v1",
+                   "--host", LOOPBACK_HOST])
+assert args.host == LOOPBACK_HOST, args.host
+ok(f"прослушка уводится на петлю явным ключом --host {LOOPBACK_HOST}")
 
 assert ServiceSettings(engine_url="http://127.0.0.1:8000/v1",
                        model="m").memory_bench is True, \

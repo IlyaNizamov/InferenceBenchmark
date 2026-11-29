@@ -37,15 +37,17 @@ logger = logging.getLogger(__name__)
 # сигналов и в самопроверки. Русские подписи живут в интерфейсе.
 
 KIND_MODEL = "model"
+KIND_BASE_MODEL = "base_model"
 KIND_INFERENCE = "inference"
 KIND_VERSION = "inference_version"
 KIND_GPU = "gpu_model"
 
-KINDS = (KIND_INFERENCE, KIND_MODEL, KIND_VERSION, KIND_GPU)
+KINDS = (KIND_INFERENCE, KIND_BASE_MODEL, KIND_MODEL, KIND_VERSION, KIND_GPU)
 
 # Таблица, в которой живёт вид
 _TABLES: Dict[str, str] = {
     KIND_INFERENCE: "ref_inferences",
+    KIND_BASE_MODEL: "ref_base_models",
     KIND_MODEL: "ref_models",
     KIND_VERSION: "ref_inference_versions",
     KIND_GPU: "ref_gpu_models",
@@ -56,6 +58,7 @@ _TABLES: Dict[str, str] = {
 # ломать две вещи вместо одной
 _PAYLOAD_KEYS: Dict[str, str] = {
     KIND_MODEL: "models",
+    KIND_BASE_MODEL: "base_models",
     KIND_INFERENCE: "inference_types",
     KIND_VERSION: "inference_versions",
     KIND_GPU: "gpu_models",
@@ -105,6 +108,35 @@ def _named_rows(conn: sqlite3.Connection, table: str) -> List[Dict]:
             for row in rows]
 
 
+def _model_rows(conn: sqlite3.Connection, where: str = "",
+                params: Sequence = ()) -> List[Dict]:
+    """
+    Модели вместе с базовой: `id`, `name`, `portal_id`, `base_model_id`,
+    `base_model`, `base_model_portal_id`
+
+    Соединение внешнее: сборка без базовой модели — обычное состояние, и
+    выпасть из списка она не имеет права. Номер базовой на портале нужен
+    там же, где и сама базовая: он уезжает в теле сборки при выгрузке.
+    """
+    rows = conn.execute(
+        "SELECT m.id, m.name, m.portal_id, m.base_model_id, "
+        "       b.name AS base_name, b.portal_id AS base_portal_id "
+        "FROM ref_models AS m "
+        "LEFT JOIN ref_base_models AS b ON b.id = m.base_model_id "
+        + (f"WHERE {where} " if where else "")
+        + "ORDER BY m.name COLLATE NOCASE",
+        list(params),
+    ).fetchall()
+    return [{
+        "id": row["id"],
+        "name": row["name"],
+        "portal_id": row["portal_id"],
+        "base_model_id": row["base_model_id"],
+        "base_model": row["base_name"],
+        "base_model_portal_id": row["base_portal_id"],
+    } for row in rows]
+
+
 def _version_rows(conn: sqlite3.Connection, where: str = "",
                   params: Sequence = ()) -> List[Dict]:
     """
@@ -132,9 +164,15 @@ def _version_rows(conn: sqlite3.Connection, where: str = "",
 
 
 def models(path: Optional[Path] = None) -> List[Dict]:
-    """Модели: `[{'id', 'name', 'portal_id'}]` по алфавиту"""
+    """Модели вместе с базовой, по алфавиту"""
     with session(path) as conn:
-        return _named_rows(conn, "ref_models")
+        return _model_rows(conn)
+
+
+def base_models(path: Optional[Path] = None) -> List[Dict]:
+    """Базовые модели: `[{'id', 'name', 'portal_id'}]` по алфавиту"""
+    with session(path) as conn:
+        return _named_rows(conn, "ref_base_models")
 
 
 def inferences(path: Optional[Path] = None) -> List[Dict]:
@@ -165,7 +203,8 @@ def all_references(path: Optional[Path] = None) -> Dict[str, List[Dict]]:
     """
     with session(path) as conn:
         return {
-            "models": _named_rows(conn, "ref_models"),
+            "models": _model_rows(conn),
+            "base_models": _named_rows(conn, "ref_base_models"),
             "inference_types": _named_rows(conn, "ref_inferences"),
             "inference_versions": _version_rows(conn),
             "gpu_models": _named_rows(conn, "ref_gpu_models"),
@@ -181,7 +220,7 @@ def pending(path: Optional[Path] = None) -> Dict[str, List[Dict]]:
     """
     with session(path) as conn:
         result: Dict[str, List[Dict]] = {}
-        for kind in (KIND_MODEL, KIND_INFERENCE, KIND_GPU):
+        for kind in (KIND_BASE_MODEL, KIND_INFERENCE, KIND_GPU):
             table = _table(kind)
             rows = conn.execute(
                 f'SELECT id, name, portal_id FROM "{table}" '
@@ -191,6 +230,10 @@ def pending(path: Optional[Path] = None) -> Dict[str, List[Dict]]:
                 {"id": row["id"], "name": row["name"], "portal_id": None}
                 for row in rows
             ]
+        # Модели едут со своей базовой: в теле сборки уезжает её номер,
+        # и знать его надо до отправки
+        result[_PAYLOAD_KEYS[KIND_MODEL]] = _model_rows(
+            conn, "m.portal_id IS NULL")
         result[_PAYLOAD_KEYS[KIND_VERSION]] = _version_rows(
             conn, "v.portal_id IS NULL")
         return result
@@ -235,11 +278,99 @@ def _ensure_named(conn: sqlite3.Connection, table: str, name: str,
             "portal_id": int(portal_id) if portal_id is not None else None}
 
 
-def ensure_model(name: str, *, portal_id: Optional[int] = None,
-                 path: Optional[Path] = None) -> Dict:
-    """Модель по названию: найдёт готовую или заведёт новую"""
+def ensure_base_model_row(conn: sqlite3.Connection, name: str,
+                          portal_id: Optional[int] = None) -> Dict:
+    """
+    Базовая модель на уже открытом соединении
+
+    Нужна ровно одному вызывающему — миграции схемы 2 → 3, которая работает
+    внутри `db.init()`: открывать там своё соединение через `session()` нельзя,
+    база в этот момент как раз и открывается.
+    """
+    return _ensure_named(conn, "ref_base_models", name, portal_id)
+
+
+def ensure_base_model(name: str, *, portal_id: Optional[int] = None,
+                      path: Optional[Path] = None) -> Dict:
+    """Базовая модель по названию: найдёт готовую или заведёт новую"""
     with session(path) as conn:
-        return _ensure_named(conn, "ref_models", name, portal_id)
+        return ensure_base_model_row(conn, name, portal_id)
+
+
+def _resolve_base_model(conn: sqlite3.Connection,
+                        base_model: Union[str, int]) -> Dict:
+    """
+    Базовая модель по названию или по локальному номеру
+
+    Названием пользуется окно, когда человек ввёл новое имя; номером — когда
+    он выбрал готовое из списка.
+    """
+    if isinstance(base_model, bool):
+        raise ValueError("Базовая модель задаётся названием или локальным номером")
+    if isinstance(base_model, int):
+        row = conn.execute(
+            "SELECT id, name, portal_id FROM ref_base_models WHERE id = ?",
+            (base_model,)).fetchone()
+        if row is None:
+            raise ValueError(
+                f"Базовой модели с локальным номером {base_model} нет в базе")
+        return {"id": row["id"], "name": row["name"], "portal_id": row["portal_id"]}
+    return _ensure_named(conn, "ref_base_models", base_model, None)
+
+
+def ensure_model(name: str, *, base_model: Union[str, int, None] = None,
+                 portal_id: Optional[int] = None,
+                 path: Optional[Path] = None) -> Dict:
+    """
+    Модель по названию: найдёт готовую или заведёт новую
+
+    Базовая модель проставляется только пустому полю — как и номер портала.
+    Правило на оба поля одно: и то и другое уже принятое решение, и
+    перезаписывать его вслепую нельзя. Сменить базовую можно явно, через
+    `set_base_model`, — то есть руками человека.
+
+    Args:
+        base_model: название базовой модели или её локальный номер. По названию
+            базовая заводится сама
+    """
+    with session(path) as conn:
+        found = _ensure_named(conn, "ref_models", name, portal_id)
+        if base_model is not None:
+            base = _resolve_base_model(conn, base_model)
+            row = conn.execute(
+                "SELECT base_model_id FROM ref_models WHERE id = ?",
+                (found["id"],)).fetchone()
+            if row["base_model_id"] is None:
+                conn.execute(
+                    "UPDATE ref_models SET base_model_id = ? WHERE id = ?",
+                    (base["id"], found["id"]))
+        return _model_rows(conn, "m.id = ?", (found["id"],))[0]
+
+
+def set_base_model(model_id: int, base_model_id: Optional[int],
+                   path: Optional[Path] = None) -> Dict:
+    """
+    Явно связывает сборку с базовой моделью или снимает связь
+
+    Единственный путь, которым заполненная базовая модель меняется. Зовётся
+    из вкладки «Справочники», то есть только человеком: автоугадывание сюда
+    не ходит — оно заполняет пустое, а не исправляет чужой выбор.
+
+    Raises:
+        KeyError: сборки или базовой модели с таким номером нет
+    """
+    with session(path) as conn:
+        if conn.execute("SELECT id FROM ref_models WHERE id = ?",
+                        (model_id,)).fetchone() is None:
+            raise KeyError(f"Модели с номером {model_id} в справочнике нет")
+        if base_model_id is not None and conn.execute(
+                "SELECT id FROM ref_base_models WHERE id = ?",
+                (base_model_id,)).fetchone() is None:
+            raise KeyError(f"Базовой модели с номером {base_model_id} нет")
+
+        conn.execute("UPDATE ref_models SET base_model_id = ? WHERE id = ?",
+                     (base_model_id, model_id))
+        return _model_rows(conn, "m.id = ?", (model_id,))[0]
 
 
 def ensure_inference(name: str, *, portal_id: Optional[int] = None,
@@ -441,13 +572,39 @@ def merge_portal(payload: Dict[str, List[Dict]],
     counters = {"added": 0, "linked": 0}
 
     with session(path) as conn:
-        # Движки идут первыми: версии ссылаются на них, и связать версию
-        # с движком по портальному номеру можно только после этого
+        # Движки и базовые модели идут первыми: версии ссылаются на движки,
+        # сборки — на базовые модели, и связать их по портальному номеру
+        # можно только после этого
         _merge_named(conn, "ref_inferences", payload.get("inference_types") or [],
+                     counters)
+        _merge_named(conn, "ref_base_models", payload.get("base_models") or [],
                      counters)
         _merge_named(conn, "ref_models", payload.get("models") or [], counters)
         _merge_named(conn, "ref_gpu_models", payload.get("gpu_models") or [],
                      counters)
+
+        # Базовая модель сборки: портал знает её своим номером, и связывать
+        # надо по нему, а не по имени — имя там мог поправить владелец.
+        # Пустое поле заполняется, заполненное не трогается: локальная связь
+        # могла быть выставлена человеком уже после последней выгрузки
+        for item in payload.get("models") or []:
+            item = item or {}
+            name = str(item.get("name") or "").strip()
+            base_portal_id = item.get("base_model")
+            if not name or base_portal_id is None:
+                continue
+            base = conn.execute(
+                "SELECT id FROM ref_base_models WHERE portal_id = ?",
+                (base_portal_id,)).fetchone()
+            if base is None:
+                logger.warning("Базовая модель №%s с портала неизвестна локально — "
+                               "сборка «%s» осталась без неё", base_portal_id, name)
+                continue
+            cursor = conn.execute(
+                "UPDATE ref_models SET base_model_id = ? "
+                "WHERE name = ? AND base_model_id IS NULL", (base["id"], name))
+            if cursor.rowcount:
+                counters["linked"] += 1
 
         for item in payload.get("inference_versions") or []:
             item = item or {}

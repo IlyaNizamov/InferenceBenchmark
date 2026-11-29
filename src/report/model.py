@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from core.agent_trajectory import CACHED_TOKENS_HINT
+from core.concurrency import ConcurrencyStep, queued
+from core.gpu_specs import report_ceiling
 from core.trajectory_data import STEP_COUNT
 from core.registry import (
     METHODOLOGY_VERSION,
@@ -475,6 +477,20 @@ SOURCE_TITLES = {
 # --- Разделы -----------------------------------------------------------------
 
 
+def _cache_and_spec(data):
+    kv = _dig(data, "environment", "engine_kv_cache") or {}
+    spec = _dig(data, "environment", "engine_spec_decode") or {}
+    kv_parts = [str(kv["dtype"])] if kv.get("dtype") else []
+    if kv.get("capacity_tokens"):
+        kv_parts.append(f"{kv['capacity_tokens']} токенов")
+    if kv.get("bytes_per_token"):
+        kv_parts.append(f"{kv['bytes_per_token']:g} Б/токен ({kv.get('source') or 'оценка'})")
+    name = spec.get("method") or ("включён" if spec.get("enabled") else "")
+    if spec.get("draft_length"):
+        name += f" · черновик {spec['draft_length']:g} ток."
+    return {"KV-кэш": ", ".join(kv_parts), "Спекулятивный декодинг": name}
+
+
 def _header_section(data: Dict, params: Dict,
                     values: Optional[Dict[str, object]] = None) -> Section:
     """
@@ -547,6 +563,7 @@ def _header_section(data: Dict, params: Dict,
         ("Запуск в Docker", "да" if (params.get("is_docker")
                                      or target.get("is_docker")) else ""),
         ("Сэмплирование", sampling_text),
+        *_cache_and_spec(data).items(),
         ("Режим замера", MODE_TITLES.get(mode, mode)),
         ("Версия методики", version),
         ("Начало прогона", data.get("started_at") or params.get("started_at")),
@@ -733,6 +750,16 @@ def _latency_section(data: Dict, values: Dict[str, object], theme: Theme) -> Sec
                  "токена, размазанное по всему ответу."))
 
     section.blocks.extend(_prefill_blocks(stats, theme))
+    ceiling = report_ceiling(data)
+    if ceiling:
+        tps, assumed = ceiling
+        measured = _number(values.get("decode_tps"))
+        message = f"Оценка потолка decode по чтению весов на батче 1 — {tps:.1f} ток/с."
+        if measured is not None:
+            message += f" Замер {measured:.1f} ток/с ({100 * measured / tps:.0f}% от оценки)."
+        if assumed:
+            message += " Принято равномерное размещение всех весов на GPU."
+        section.blocks.append(Note(message))
 
     table = _metrics_table(ids, data, values)
     if table:
@@ -780,7 +807,7 @@ def _prefill_blocks(stats: Dict, theme: Theme) -> List[Block]:
     if r2 is not None:
         note += f" R² замера — {format_number(r2, 3)}."
 
-    return [_line_block(
+    blocks: List[Block] = [_line_block(
         series, theme=theme, better=BETTER_DOWN,
         x_label="длина промпта, токенов",
         y_label="время до первого токена, с",
@@ -788,6 +815,55 @@ def _prefill_blocks(stats: Dict, theme: Theme) -> List[Block]:
         title="Лестница длин промпта",
         note=note,
     )]
+
+    segments = Series("Чтение входа на отрезке лестницы", [
+        (float(p["prompt_tokens"]), float(p["segment_tps"]))
+        for p in points
+        if p.get("prompt_tokens") and _number(p.get("segment_tps"))])
+    if len(segments.points) >= 2:
+        blocks.append(_line_block(
+            [segments], theme=theme, better=BETTER_UP,
+            x_label="длина промпта, токенов", y_label="ток/сек",
+            x_log=True, x_format="tokens", y_digits=0,
+            title="Скорость чтения входа по ступеням",
+            note="Скорость считается по разности соседних ступеней, поэтому "
+                 "постоянные накладные расходы запроса в неё не попадают. "
+                 "Ровная линия означает, что число выше — честная скорость "
+                 "префилла; проседание вправо — что на длинном промпте "
+                 "движок читает вход медленнее, и сводное число это "
+                 "усредняет. У нижней ступени отрезка нет, и на графике "
+                 "её не будет."))
+
+    blocks.append(_prefill_table(points))
+    return blocks
+
+
+def _prefill_table(points: Sequence[Dict]) -> Table:
+    """Ступени лестницы числами: график показывает форму, таблица — величины"""
+    rows: List[List[Cell]] = []
+    for point in sorted(points, key=lambda p: _number(p.get("prompt_tokens")) or 0):
+        samples = [x for x in (point.get("samples") or []) if _number(x) is not None]
+        spread = (f"{format_number(min(samples), 3)}…{format_number(max(samples), 3)}"
+                  if len(samples) > 1 else "—")
+        cached = _number(point.get("cached_tokens"))
+        rows.append([
+            Cell(format_tokens(float(point.get("prompt_tokens") or 0)), numeric=True),
+            Cell(format_number(_number(point.get("ttft")), 3), numeric=True),
+            Cell(spread, numeric=True),
+            Cell(format_number(_number(point.get("segment_tps")), 0), numeric=True),
+            Cell("—" if not cached else format_tokens(cached),
+                 numeric=True,
+                 color=STATUS_COLORS[STATUS_UNRELIABLE] if cached else None),
+        ])
+    return Table(
+        columns=["Длина промпта, ток.", "TTFT минимум, с", "Разброс замеров, с",
+                 "Чтение входа, ток/сек", "Из кэша, ток."],
+        rows=rows, title="Ступени лестницы",
+        note="В регрессию идёт минимум по повторам: очередь, сборка мусора "
+             "и сетевой джиттер время только добавляют. Непустая колонка "
+             "кэша означает, что движок переиспользовал KV вопреки "
+             "анти-кэш-маркеру — такая ступень занижена, и скорость "
+             "на её отрезке завышена.")
 
 
 def _prefix_cache_section(data: Dict, values: Dict[str, object],
@@ -990,6 +1066,38 @@ def _context_table(points: Sequence[Dict]) -> Table:
         note="Глубины иголки — 10%, 50% и 90% от длины контекста. "
              "«2 из 3» означает, что факт из середины стога модель уже "
              "не достала, хотя контекст формально приняла.")
+
+
+def _capacity_section(data, values, theme):
+    section = Section(title="Ёмкость реплики", anchor="capacity")
+    details = _details(data, "concurrency")
+    steps = [ConcurrencyStep(**{k: v for k, v in point.items() if k in ConcurrencyStep.__dataclass_fields__})
+             for point in details.get("curve") or [] if isinstance(point, dict) and point.get("concurrency")]
+    if steps:
+        series = Series("Задержка между токенами", labels=[])
+        table = Table(columns=["Батч", "Суммарно, ток/с", "ITL p95, мс/токен", "TTFT p95, с", "Ступень"])
+        baseline = next((s for s in steps if s.complete), None)
+        for step in steps:
+            state = ("отказ запроса" if not step.complete else "сверх слотов" if step.over_slots
+                     else "очередь" if queued(step, baseline) else "поток пачкой" if step.buffered else "измерена")
+            itl = step.itl_p95_per_token
+            ms = itl * 1000 if itl is not None else None
+            if step.complete and step.aggregate_tps is not None and ms is not None:
+                series.points.append((step.aggregate_tps, ms))
+                series.labels.append(f"батч {step.concurrency} · {state}")
+            table.rows.append([Cell(str(step.concurrency)), Cell(format_number(step.aggregate_tps, 1)),
+                               Cell(format_number(ms, 2)), Cell(format_number(step.ttft_p95, 2)), Cell(state)])
+        if series.points:
+            section.blocks.append(_line_block(
+                [series], theme=theme, better=BETTER_DOWN, title="Скорость и задержка при росте нагрузки",
+                x_label="суммарная скорость, ток/с", y_label="ITL p95, мс/токен", y_digits=2))
+        section.blocks.append(table)
+    metrics = _metrics_table(("concurrency",), data, values)
+    if metrics:
+        section.blocks.append(metrics)
+    if steps or metrics:
+        section.blocks.extend(_status_blocks(data, ("concurrency",)))
+    return section
 
 
 def _quality_section(data: Dict, values: Dict[str, object], theme: Theme) -> Section:
@@ -1369,6 +1477,7 @@ def build_report(data: Optional[Dict] = None, *,
         _latency_section(data, values, theme),
         _prefix_cache_section(data, values, theme),
         _context_section(data, values, theme),
+        _capacity_section(data, values, theme),
         _quality_section(data, values, theme),
         _trajectory_section(data, values, theme),
         _environment_section(data, hardware),
@@ -1474,6 +1583,8 @@ def _run_fact(view: _RunView, name: str) -> str:
         sampling = determinism.get("sampling")
         sampling = sampling if isinstance(sampling, dict) else {}
         return str(sampling.get("summary") or "")
+    if name in ("KV-кэш", "Спекулятивный декодинг"):
+        return _cache_and_spec(data)[name]
     if name == "Дата":
         when = either("finished_at", "saved_at", "started_at")
         return str(when or "").replace("T", " ")
@@ -1493,7 +1604,7 @@ def _run_fact(view: _RunView, name: str) -> str:
 # Шапка сравнения: то, чем прогоны вообще могут отличаться друг от друга
 COMPARE_FACTS: Tuple[str, ...] = (
     "Модель", "Квантование", "Движок инференса", "Версия движка", "Видеокарты",
-    "Параллельных запросов", "Сэмплирование", "Режим замера",
+    "Параллельных запросов", "Сэмплирование", "KV-кэш", "Спекулятивный декодинг", "Режим замера",
     "Версия методики", "Дата", "Описание",
 )
 

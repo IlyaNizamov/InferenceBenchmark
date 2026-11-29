@@ -54,7 +54,7 @@ def ok(message: str):
     print(f"  OK  {message}")
 
 
-def context(parallel: int = 10, context_limit=None, **tests) -> RunContext:
+def context(parallel: int = 10, context_limit=None, slots=None, **tests) -> RunContext:
     """
     Контекст прогона с заданной параллельностью и набором галочек
 
@@ -70,7 +70,7 @@ def context(parallel: int = 10, context_limit=None, **tests) -> RunContext:
         parallel=parallel, tests=dict(tests),
     )
     run_context = RunContext(config)
-    run_context._engine_info = EngineInfo(context_limit=context_limit,
+    run_context._engine_info = EngineInfo(context_limit=context_limit, slots=slots,
                                           source="подставлено проверкой")
     return run_context
 
@@ -87,8 +87,8 @@ print("Параллельность 1: параллельные тесты не 
 
 # Потолок контекста заведомо мал: в этом контексте обязаны сработать все
 # причины пропуска сразу, и параллельные, и траекторная
-alone = context(parallel=1, context_limit=8192, seq_no_so=True, par_no_so=True,
-                par_so=True, throughput=True, agent_trajectory=True)
+alone = context(parallel=1, context_limit=8192, slots=1, seq_no_so=True, par_no_so=True,
+                par_so=True, throughput=True, agent_trajectory=True, concurrency=True)
 
 for test_id in PARALLEL_TESTS:
     result = outcome(test_id, alone)
@@ -199,13 +199,30 @@ ok("движок, не сказавший о потолке контекста, 
 
 
 print()
+print("Лестница параллельности и слоты движка")
+
+# Один слот — движок не батчит, лестница свелась бы к одной ступени, уже
+# померенной последовательным тестом. Пропуск с причиной, а не пустая колонка
+single = outcome("concurrency", alone)
+assert single.status == STATUS_SKIPPED, single
+assert "один слот" in single.reason, single.reason
+assert not single.metrics, single.metrics
+ok("при одном слоте лестница пропущена с причиной: " + single.reason)
+
+for slots in (None, 4):
+    assert TESTS_BY_ID["concurrency"].skip_reason(
+        context(slots=slots, concurrency=True)) == "", slots
+ok("четыре слота или молчание движка о слотах лестницу не отменяют")
+
+print()
 print("Согласованность с реестром")
 
 # Причина пропуска — необязательное поле, и тесты без неё обязаны решаться
 # по-старому: галочка есть — гоним
 declared = [spec.id for spec in TESTS if spec.skip_reason is not None]
-assert declared == ["par_no_so", "par_so", "throughput", "agent_trajectory"], declared
-ok("причину пропуска объявляют ровно четыре теста: " + ", ".join(declared))
+assert declared == ["par_no_so", "par_so", "throughput", "agent_trajectory",
+                    "concurrency"], declared
+ok("причину пропуска объявляют ровно пять тестов: " + ", ".join(declared))
 
 for spec in TESTS:
     if spec.skip_reason is None:

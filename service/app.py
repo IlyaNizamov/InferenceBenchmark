@@ -16,10 +16,18 @@ HTTP-эндпоинты сервиса замеров
 эндпоинты перебора не регистрируются вовсе: их нет ни по своим путям,
 ни в схеме OpenAPI. Это не «403 на всякий случай», а отсутствие кода,
 который мог бы что-то запустить.
+
+Тем же правилом живёт чтение лога. Движок, поднятый руками, пишет лог в файл
+(`llama-server --log-file`), и сервис его дочитывает — но только тот файл,
+который назван ключом `--engine-log-file` при запуске самого сервиса. Пути
+по сети не принимаются здесь так же, как и везде: иначе сервис стал бы
+средством читать чужие файлы на машине с картами. Без источника лога
+эндпоинты `/engine/*` не регистрируются.
 """
 
 import json
 import logging
+from dataclasses import dataclass, field
 from typing import Dict, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -41,6 +49,7 @@ from service.config import (
     build_run_config,
     health_payload,
 )
+from service.engine_log import LogRing, LogTail
 from service.jobs import Job, JobManager, RunBusy
 from version import __version__
 
@@ -72,7 +81,7 @@ def require_token(request: Request) -> str:
 
 def _environment_hooks(settings: ServiceSettings, model: str,
                        expected_context: Optional[int], config,
-                       bandwidth=None):
+                       bandwidth=None, enrich=None):
     """
     Пара замыканий вокруг прогона: собрать окружение до и дополнить после
 
@@ -131,7 +140,8 @@ def _environment_hooks(settings: ServiceSettings, model: str,
 
         if env.hardware.gpus:
             watcher.start()
-        return env.to_dict()
+        snapshot = env.to_dict()
+        return enrich(snapshot) if enrich else snapshot
 
     def after(environment: Dict[str, object]):
         """
@@ -214,6 +224,7 @@ def create_app(settings: ServiceSettings, whitelist=None,
     app.state.jobs = JobManager()
     app.state.engine = None
     app.state.sweeps = None
+    app.state.engine_tail = None
     app.state.memory_bandwidth = memory_bandwidth
     # Модель и квантование, снятые с движка. Читает их старт сервиса — он
     # и так спрашивает движок, чтобы узнать имя модели, — и второй раз
@@ -273,7 +284,7 @@ def create_app(settings: ServiceSettings, whitelist=None,
         env = collect_environment(
             settings.engine_url, settings.api_key,
             settings.model).with_memory_bandwidth(app.state.memory_bandwidth)
-        snapshot = env.to_dict()
+        snapshot = _enrich_logged(app, env.to_dict())
         snapshot["facts"] = engine_facts(env)
         # Раз уж движок ответил, запомним модель и квантование: `/health`
         # спрашивают чаще, а ходить за ними оттуда нельзя вовсе. Сюда
@@ -304,7 +315,8 @@ def create_app(settings: ServiceSettings, whitelist=None,
         model = config.model
         collector, after = _environment_hooks(settings, model,
                                               request.expected_context, config,
-                                              app.state.memory_bandwidth)
+                                              app.state.memory_bandwidth,
+                                              lambda snapshot: _enrich_logged(app, snapshot))
         try:
             job = app.state.jobs.start(config, collector, after)
         except RunBusy as busy:
@@ -378,7 +390,202 @@ def create_app(settings: ServiceSettings, whitelist=None,
     if settings.allow_engine_control and whitelist is not None:
         _register_engine_control(app, settings, whitelist)
 
+    # Лог движка, поднятого руками. Файл назван при запуске сервиса и только
+    # там: путь, пришедший по сети, сделал бы сервис средством читать чужие
+    # файлы на машине с картами. Отсутствие файла на диске ошибкой не считается
+    # — обычный порядок как раз такой, сервис поднимают первым
+    if settings.engine_log_file:
+        tail = LogTail(settings.engine_log_file,
+                       LogRing(capacity=settings.engine_log_lines))
+        # Поток демонский и не останавливается на закрытии приложения: он
+        # только читает файл и умирает вместе с процессом сервиса. Явный
+        # `stop` оставлен для самопроверок, где приложений создаётся много
+        tail.start()
+        app.state.engine_tail = tail
+        logger.info("Лог движка читается из файла %s. Движок для этого надо "
+                    "запускать с `--log-file %s --log-colors off --verbosity 4`: "
+                    "на пороге по умолчанию строки загрузки не попадают даже "
+                    "в файл", settings.engine_log_file, settings.engine_log_file)
+
+    # Чтение лога подключается, когда есть хоть один источник. Условие снова
+    # условие регистрации: без источника этих путей нет ни в приложении,
+    # ни в схеме OpenAPI, и клиенту незачем гадать, отчего ответ пуст
+    if settings.allow_engine_control or settings.engine_log_file:
+        _register_engine_log(app, settings)
+
     return app
+
+
+@dataclass
+class LogView:
+    """
+    Источник лога, каким его видит обработчик запроса
+
+    Обработчику всё равно, чем добыт лог — перехваченным stdout своего
+    процесса или дочитанным файлом чужого. Разница между источниками
+    заканчивается здесь, и дальше идёт один разбор на оба случая.
+    """
+
+    origin: str
+    log: object
+    since_index: int
+    config_id: str = ""
+    pid: Optional[int] = None
+    # Жив ли сам движок. `None` — неизвестно, и это единственный честный
+    # ответ для чужого процесса: файл лога остаётся на диске и после того,
+    # как движок остановили, а состояние читателя лежит в `source`
+    alive: Optional[bool] = None
+    path: str = ""
+    source: Dict[str, object] = field(default_factory=dict)
+
+
+def _enrich_logged(app, snapshot):
+    view = _current_log_view(app)
+    if view and snapshot.get("engine_kind") in ("", "llama.cpp", None):
+        view.log.placement(view.since_index).enrich(snapshot)
+    return snapshot
+
+
+def _current_log_view(app) -> Optional[LogView]:
+    controller = app.state.engine
+    if controller is not None and controller.owns_engine and controller.process:
+        process = controller.process
+        return LogView(
+            origin="process",
+            log=controller.log,
+            since_index=process.log_index_at_start,
+            config_id=controller.config_id,
+            pid=process.pid,
+            alive=process.alive,
+            path=controller.log.path or "",
+        )
+
+    tail = app.state.engine_tail
+    if tail is not None and tail.opened:
+        return LogView(
+            origin="file",
+            log=tail.log,
+            since_index=tail.log_index_at_start,
+            # Движок поднят руками: под какой конфигурацией он поднят
+            # и жив ли ещё — сервис не знает и выдумывать не станет.
+            # Идёт ли чтение файла, видно в `source.following`
+            path=tail.path,
+            source=tail.to_dict(),
+        )
+
+    return None
+
+
+def _register_engine_log(app: FastAPI, settings: ServiceSettings):
+    """
+    Подключает чтение лога движка — из своего процесса или из файла
+
+    Вызывается, когда есть хоть один источник: либо сервису разрешено
+    поднимать движок самому (`--allow-engine-control`), либо ему назван файл,
+    в который движок пишет лог (`--engine-log-file`). Нет ни того ни другого —
+    эндпоинтов нет вовсе, как и всего остального, чего сервису не разрешали.
+
+    Источник выбирается на каждый запрос, а не при регистрации: сервис может
+    одновременно уметь и то и другое, и пока движок поднят им самим,
+    правильный ответ даёт его stdout, а не файл, оставшийся от прошлого
+    ручного запуска.
+    """
+
+    def _view() -> LogView:
+        view = _current_log_view(app)
+        if view:
+            return view
+        raise HTTPException(status_code=409, detail=_no_log_reason(settings, app.state.engine_tail))
+
+    @app.get("/engine/log")
+    def engine_log(lines: int = Query(default=200, ge=1, le=5000),
+                   _: str = Depends(require_token)) -> Dict[str, object]:
+        """Хвост лога движка: своего процесса или файла, названного при запуске"""
+        view = _view()
+        # Только строки текущего запуска: буфер общий на весь перебор и на все
+        # перезапуски движка, и хвост целиком показал бы вперемешку лог
+        # предыдущей конфигурации
+        own = view.log.since(view.since_index)
+        tail = own[-lines:]
+        return {
+            "origin": view.origin,
+            "config_id": view.config_id,
+            "pid": view.pid,
+            "alive": view.alive,
+            "total_lines": view.log.total,
+            "capacity": view.log.capacity,
+            "file": view.path,
+            "source": view.source,
+            "lines": [line.to_dict() for line in tail],
+        }
+
+    @app.get("/engine/warnings")
+    def engine_warnings(_: str = Depends(require_token)) -> Dict[str, object]:
+        """Разобранные предупреждения текущего запуска движка"""
+        view = _view()
+        found = view.log.warnings(view.since_index)
+        return {
+            "origin": view.origin,
+            "config_id": view.config_id,
+            "warnings": [warning.to_dict() for warning in found],
+            "blocking": [warning.to_dict() for warning in found if warning.blocking],
+        }
+
+    @app.get("/engine/placement")
+    def engine_placement(_: str = Depends(require_token)) -> Dict[str, object]:
+        """
+        Где лежат веса: слои на картах, размеры буферов, перенос тензоров
+
+        Единственный источник этих чисел — лог загрузки. По HTTP движок
+        о раскладке не говорит ничего, а `-ngl` из командной строки на MoE
+        отвечает неправильно: при `-ngl 999` все слои числятся на карте и
+        тогда, когда эксперты держатся в ОЗУ.
+        """
+        view = _view()
+        placement = view.log.placement(view.since_index)
+        payload = placement.to_dict()
+        payload["origin"] = view.origin
+        payload["config_id"] = view.config_id
+        if not placement.known:
+            # Вытеснением это быть не может: события раскладки лежат отдельно
+            # от строк и кольцевым буфером не режутся, а файл читается
+            # с начала. Значит, строк загрузки в логе действительно нет —
+            # движок пишет не в этот файл либо не печатает их вовсе
+            payload["note"] = (
+                "строк о раскладке в логе нет. Они печатаются один раз, при "
+                "загрузке модели: проверьте, что движок запущен с `--log-file` "
+                "на тот же файл и с `--verbosity 4` (на пороге по умолчанию "
+                "строки загрузки не попадают даже в файл), и перезапустите "
+                "его — файл читается с начала. Построчный перенос тензоров "
+                "(`--override-tensor`, `--n-cpu-moe`) требует `--verbosity 5`")
+        return payload
+
+
+def _no_log_reason(settings: ServiceSettings, tail) -> Dict[str, object]:
+    """Почему лога нет — так, чтобы по ответу было понятно, что делать"""
+    if tail is not None:
+        return {
+            "error": f"файл лога {tail.path} пока не прочитан",
+            "note": ("движок ещё не писал в него или файла нет вовсе. "
+                     f"Запустите движок с ключами `--log-file {tail.path} "
+                     "--log-colors off --verbosity 4`, и проверьте, что "
+                     "каталог файла существует: движок его не создаёт и "
+                     "об отказе не сообщает"),
+            "source": tail.to_dict(),
+        }
+    if settings.allow_engine_control:
+        return {
+            "error": "лога нет: движок запущен не сервисом",
+            "note": ("stdout чужого процесса перехватить нельзя. Лог появится, "
+                     "когда движок поднимет сам сервис — перебором "
+                     "конфигураций, — либо когда сервису укажут файл лога "
+                     "ключом --engine-log-file"),
+        }
+    return {
+        "error": "сервису неоткуда взять лог движка",
+        "note": ("запустите сервис с --engine-log-file ФАЙЛ, а движок — "
+                 "с --log-file на тот же файл"),
+    }
 
 
 def _register_engine_control(app: FastAPI, settings: ServiceSettings, whitelist):
@@ -401,22 +608,6 @@ def _register_engine_control(app: FastAPI, settings: ServiceSettings, whitelist)
     controller = EngineController(whitelist)
     app.state.engine = controller
     app.state.sweeps = SweepManager(controller, settings)
-
-    def _require_own_engine():
-        """
-        Отказ, если движок поднят не сервисом
-
-        У чужого процесса stdout не перехватить, и честный ответ здесь —
-        «лога нет». Пустой список означал бы «движок ничего не написал»,
-        а это неправда.
-        """
-        if not controller.owns_engine:
-            raise HTTPException(status_code=409, detail={
-                "error": "лога нет: движок запущен не сервисом",
-                "note": ("stdout чужого процесса перехватить нельзя. Лог "
-                         "появится, когда движок поднимет сам сервис — "
-                         "перебором конфигураций"),
-            })
 
     @app.get("/sweep/configs")
     def sweep_configs(_: str = Depends(require_token)) -> Dict[str, object]:
@@ -530,36 +721,6 @@ def _register_engine_control(app: FastAPI, settings: ServiceSettings, whitelist)
         return {"sweep_id": sweep_id, "status": job.status,
                 "note": ("остановка произойдёт на ближайшем шаге; движок "
                          "вернётся на исходную конфигурацию")}
-
-    @app.get("/engine/log")
-    def engine_log(lines: int = Query(default=200, ge=1, le=5000),
-                   _: str = Depends(require_token)) -> Dict[str, object]:
-        """Хвост лога движка, запущенного сервисом"""
-        _require_own_engine()
-        # Только строки текущего процесса: буфер общий на весь перебор, и
-        # хвост целиком показал бы вперемешку лог предыдущей конфигурации
-        own = controller.log.since(controller.process.log_index_at_start)
-        tail = own[-lines:]
-        return {
-            "config_id": controller.config_id,
-            "pid": controller.process.pid if controller.process else None,
-            "alive": controller.process.alive if controller.process else False,
-            "total_lines": controller.log.total,
-            "capacity": controller.log.capacity,
-            "file": controller.log.path or "",
-            "lines": [line.to_dict() for line in tail],
-        }
-
-    @app.get("/engine/warnings")
-    def engine_warnings(_: str = Depends(require_token)) -> Dict[str, object]:
-        """Разобранные предупреждения текущего запуска движка"""
-        _require_own_engine()
-        found = controller.process.warnings() if controller.process else []
-        return {
-            "config_id": controller.config_id,
-            "warnings": [warning.to_dict() for warning in found],
-            "blocking": [warning.to_dict() for warning in found if warning.blocking],
-        }
 
     logger.warning("Управление движком разрешено флагом --allow-engine-control: "
                    "сервис вправе останавливать и запускать %s по %d конфигурациям "

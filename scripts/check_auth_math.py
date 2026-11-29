@@ -10,7 +10,9 @@
 отдельном потоке сама стучится на выданный loopback-порт. Соединение при этом
 настоящее, через сокет, — иначе разбор HTTP в `_LoopbackCallbackHandler`
 остался бы непроверенным. Сеть подменена целиком: `requests.post` отвечает
-заготовками и попутно считает PKCE так же, как это делает бэкенд. Клиент
+заготовками и попутно считает PKCE так же, как это делает бэкенд. Тем же
+способом проверяется правка уже созданной записи портала: метод, адрес,
+повтор после 401 и разбор отказов — 403, 404, 405 и 400. Клиент
 портала на urllib (`PortalClient`) проверяется отдельно и тем же способом:
 `urlopen` подменяется, а заголовки и повтор читаются из перехваченных запросов.
 
@@ -45,7 +47,7 @@ from app.oauth import (  # noqa: E402
     run_loopback_authorization,
 )
 import storage.portal as portal_module  # noqa: E402
-from storage.portal import ApiDataManager, PortalClient  # noqa: E402
+from storage.portal import ApiDataManager, PortalClient, PortalError  # noqa: E402
 
 
 checks = 0
@@ -109,9 +111,10 @@ class _FakeResponse:
 portal_replies = []
 
 
-def _fake_post(url, json=None, timeout=None, headers=None, **kwargs):
-    """Ответы за бэкенд: старт, обмен кода на токены и запись на портале"""
-    posts.append({"url": url, "json": json, "headers": dict(headers or {})})
+def _fake_request(method, url, json=None, timeout=None, headers=None, **kwargs):
+    """Ответы за бэкенд: старт, обмен кода на токены, запись и правка на портале"""
+    posts.append({"method": str(method).upper(), "url": url, "json": json,
+                  "headers": dict(headers or {})})
 
     if url.endswith("/api/deviceauth/start/"):
         return _FakeResponse(201, {"request_id": REQUEST_ID, "expires_in": 600})
@@ -141,6 +144,16 @@ def _fake_post(url, json=None, timeout=None, headers=None, **kwargs):
     raise AssertionError(f"проверка не имеет права ходить сюда: {url}")
 
 
+def _fake_post(url, json=None, timeout=None, headers=None, **kwargs):
+    """Тот же ответ глаголом создания: `app.oauth` ходит прямым `requests.post`"""
+    return _fake_request("POST", url, json=json, timeout=timeout,
+                         headers=headers, **kwargs)
+
+
+# Клиент портала ходит одним `requests.request` — и создание записи, и её
+# правка. Подменяется он же: подмени мы только `post`, обновление записи ушло
+# бы в настоящую сеть
+requests.request = _fake_request
 requests.post = _fake_post
 
 
@@ -406,6 +419,78 @@ manager_broken.BASE_URL = PORTAL
 manager_broken.create_entry("model-names/", {"name": "Qwen3"})
 assert "Authorization" not in posts[-1]["headers"], posts[-1]
 ok("токен вне латиницы в заголовок не попал: http.client такое не передаёт")
+
+
+# --- Обновление уже созданной записи ------------------------------------------
+#
+# Прогон, перезамеренный после отправки, обновляет свою карточку на портале,
+# а не заводит вторую: у него сохранён её номер. Отказы портала здесь разные
+# по смыслу, и все они обязаны доезжать до человека объяснением, а не пустотой
+
+print()
+print("Обновление записи на портале")
+
+reset()
+token[0] = ACCESS_TOKEN
+portal_replies.append(_FakeResponse(200, {"id": 42, "description": "пересняли"}))
+updated = manager.update_id("results/", 42, {"description": "пересняли"})
+assert updated == 42, updated
+assert posts[-1]["method"] == "PATCH", posts[-1]
+assert posts[-1]["url"] == PORTAL + "results/42/", posts[-1]["url"]
+assert posts[-1]["headers"].get("Authorization") == f"Bearer {ACCESS_TOKEN}"
+ok("обновление ушло методом PATCH по адресу записи и с токеном")
+
+reset()
+refreshed.clear()
+token[0] = ACCESS_TOKEN
+portal_replies.extend([_FakeResponse(401, {"detail": "протух"}),
+                       _FakeResponse(200, {"id": 42})])
+updated = manager.update_id("results/", 42, {"description": "пересняли"})
+assert updated == 42, updated
+assert refreshed == [True] and len(posts) == 2, (refreshed, posts)
+assert [p["method"] for p in posts] == ["PATCH", "PATCH"], posts
+ok("после 401 токен обновлён и правка повторена ровно один раз")
+
+# Портал, не давший править запись, обязан объяснить это словами: обойти
+# отказ приложением нельзя, а молчаливый None читался бы как «не принял тело»
+reset()
+refreshed.clear()
+portal_replies.extend([_FakeResponse(403, {"detail": "нельзя"}),
+                       _FakeResponse(403, {"detail": "нельзя"})])
+try:
+    manager.update_id("results/", 42, {"description": "пересняли"})
+except PortalError as e:
+    assert "не разрешил" in str(e) and "42" in str(e), str(e)
+    ok("запрет на правку объяснён словами и с номером записи")
+else:
+    raise AssertionError("отказ портала обязан доехать до человека")
+
+reset()
+portal_replies.append(_FakeResponse(404, {"detail": "нет такой"}))
+try:
+    manager.update_id("results/", 42, {"description": "пересняли"})
+except PortalError as e:
+    assert "удалили" in str(e) or "нет" in str(e), str(e)
+    ok("исчезнувшая на портале запись отличена от отказа в правке")
+else:
+    raise AssertionError("404 — это не молчание, а объяснимая причина")
+
+reset()
+portal_replies.append(_FakeResponse(405, {"detail": "метод не разрешён"}))
+try:
+    manager.update_id("results/", 42, {"description": "пересняли"})
+except PortalError as e:
+    assert "не умеет обновлять" in str(e), str(e)
+    ok("портал старой версии опознан по 405, а не выдан за поломку сети")
+else:
+    raise AssertionError("405 означает, что правки у API нет вовсе")
+
+# 400 — единственный отказ, который лечится повтором с урезанным телом:
+# ровно так же, как при создании записи. Поэтому он и отдаётся None
+reset()
+portal_replies.append(_FakeResponse(400, {"detail": "поле не знаю"}))
+assert manager.update_entry("results/", 42, {"context_curve": []}) is None
+ok("отказ по телу отдан пустым ответом — его лечит повтор без новых полей")
 
 
 

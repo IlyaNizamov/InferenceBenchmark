@@ -107,6 +107,29 @@ if (tip.opacity !== "1" || !tip.text.trim()) {
 }
 ok("наведение на кривую: " + tip.text.replace(/\s+/g, " ").trim().slice(0, 70));
 
+const capacityPoint = await evaluate(ws, `
+  (function () {
+    var svg = document.querySelector('#capacity figure[data-chart] svg');
+    svg.scrollIntoView({block: 'center', behavior: 'instant'});
+    var points = svg.querySelectorAll('circle');
+    var rect = points[points.length - 1].getBoundingClientRect();
+    return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
+  })()
+`);
+await send(ws, "Input.dispatchMouseEvent", {type: "mouseMoved", ...capacityPoint});
+const capacityTip = await evaluate(ws, `
+  new Promise(resolve => requestAnimationFrame(() => {
+    var tip = document.querySelector('.tip');
+    resolve(tip.style.opacity === "1" ? tip.textContent : "");
+  }))
+`);
+for (const expected of ["202", "батч 2", "20.00", "батч 4", "сверх слотов", "40.30"]) {
+  if (!capacityTip.includes(expected)) {
+    throw new Error("Подсказка полки нагрузки потеряла «" + expected + "»: " + capacityTip);
+  }
+}
+ok("наведение на полку нагрузки: обе задержки и батч сверх слотов");
+
 // Легенда гасит серию и возвращает её обратно
 const legend = await evaluate(ws, `
   (function () {

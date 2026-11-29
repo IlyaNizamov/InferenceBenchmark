@@ -129,6 +129,30 @@ def clip_ladder(ladder: Sequence[int],
     return tuple(kept)
 
 
+def segment_tps(previous_tokens: int, previous_ttft: Optional[float],
+                tokens: int, ttft: Optional[float]) -> Optional[float]:
+    """
+    Скорость чтения входа на отрезке между двумя точками лестницы
+
+    Считается как `(N₂ − N₁) / (t₂ − t₁)`: постоянная составляющая запроса
+    сидит в обоих временах одинаково и вычитается сама. Поточечное `N / t`
+    вместо этого делило бы на время, в котором накладные расходы занимают
+    большую часть на короткой ступени и почти ничего на длинной, — и кривая
+    получала бы горб на коротком промпте, за которым не видно настоящей
+    деградации.
+
+    У первой ступени отрезка нет, и её скорость остаётся пустой.
+    """
+    if previous_ttft is None or ttft is None:
+        return None
+    delta_tokens = tokens - previous_tokens
+    delta_time = ttft - previous_ttft
+    if delta_tokens <= 0 or delta_time <= 0:
+        # Точки совпали по длине или время не выросло — отрезок ничего не мерит
+        return None
+    return delta_tokens / delta_time
+
+
 @dataclass
 class PrefillPoint:
     """Одна точка лестницы: сколько токенов ушло на вход и за сколько"""
@@ -144,6 +168,11 @@ class PrefillPoint:
     cached_tokens: Optional[int] = None
     server_prompt_n: Optional[int] = None
     server_prompt_ms: Optional[float] = None
+    # Скорость чтения входа на отрезке от предыдущей ступени. Величина
+    # справочная: сводная метрика префилла по-прежнему считается наклоном
+    # по всем точкам сразу, а это — форма кривой между ними. Заполняется
+    # в `fill_segments`, у нижней ступени остаётся пустой
+    segment_tps: Optional[float] = None
 
     @property
     def cache_polluted(self) -> bool:
@@ -195,6 +224,24 @@ class PrefillResult:
         return any(p.cache_polluted for p in self.points)
 
 
+def fill_segments(points: Sequence[PrefillPoint]):
+    """
+    Проставляет каждой ступени скорость чтения входа на отрезке от предыдущей
+
+    Соседи ищутся по фактической длине входа, а не по порядку замера: целевая
+    длина лестницы и то, что насчитал токенизатор движка, совпадают не всегда,
+    а отрезок имеет смысл только между соседями по оси.
+    """
+    previous: Optional[PrefillPoint] = None
+    for point in sorted(points, key=lambda p: p.prompt_tokens):
+        point.segment_tps = (
+            segment_tps(previous.prompt_tokens, previous.ttft,
+                        point.prompt_tokens, point.ttft)
+            if previous is not None else None
+        )
+        previous = point
+
+
 def evaluate_points(points: Sequence[PrefillPoint]) -> PrefillResult:
     """
     Считает префилл и накладные по набору точек и решает, публиковать ли их
@@ -202,6 +249,11 @@ def evaluate_points(points: Sequence[PrefillPoint]) -> PrefillResult:
     Чистая функция без сети: вся арифметика методики живёт здесь, чтобы её
     можно было проверить без движка инференса.
     """
+    # Скорость на отрезках проставляется до всех проверок достоверности:
+    # сводный наклон публикуется не всегда, а форма кривой по ступеням
+    # нужна и на замере, который в метрику не пошёл — по ней и видно, чем
+    # он плох
+    fill_segments(points)
     result = PrefillResult(points=list(points))
 
     if len(points) < MIN_POINTS:
@@ -395,8 +447,14 @@ class PrefillTester:
                                "анти-кэш-маркер не сработал, минимум по серии занижен",
                                target, point.cached_tokens)
 
+            # Скорость отрезка проставляется сразу, а не только в сводке:
+            # лестница идёт минутами, и по ней видно, где чтение входа
+            # начинает проседать, ещё до конца замера
+            fill_segments(points)
+            segment = (f", чтение входа на отрезке {point.segment_tps:.0f} ток/сек"
+                       if point.segment_tps else "")
             report(f"Префилл, точка {point.prompt_tokens} ток.: TTFT минимум "
-                   f"{point.ttft:.3f} с по {len(samples)} прогонам")
+                   f"{point.ttft:.3f} с по {len(samples)} прогонам{segment}")
 
         result = evaluate_points(points)
         result.determinism_guaranteed = determinism

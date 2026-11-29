@@ -1,0 +1,404 @@
+diff --git a/backend/school/benchmark/models.py b/backend/school/benchmark/models.py
+index c812fc5..367fb50 100644
+--- a/backend/school/benchmark/models.py
++++ b/backend/school/benchmark/models.py
+@@ -430,6 +430,11 @@ class BenchmarkResult(models.Model):
+     prefill_curve = models.JSONField(
+         "Лестница префилла", null=True, blank=True
+     )
++    capacity_at_itl = models.PositiveIntegerField("Ёмкость при ITL до 50 мс", null=True, blank=True)
++    capacity_peak_batch = models.PositiveIntegerField("Батч пиковой скорости", null=True, blank=True)
++    capacity_peak_tps = models.FloatField("Пиковая суммарная скорость, ток/с", null=True, blank=True)
++    capacity_user_drop = models.FloatField("Падение скорости на пользователя, %", null=True, blank=True)
++    capacity_curve = models.JSONField("Лестница параллельности", null=True, blank=True)
+ 
+     environment_mismatch = models.JSONField(
+         "Расхождения окружения", default=list, blank=True
+diff --git a/backend/school/benchmark/serializers.py b/backend/school/benchmark/serializers.py
+index e081c40..1a732b2 100644
+--- a/backend/school/benchmark/serializers.py
++++ b/backend/school/benchmark/serializers.py
+@@ -1,3 +1,5 @@
++import math
++
+ from rest_framework import serializers
+ 
+ from blog.models import Post
+@@ -12,7 +14,7 @@ from .models import (
+     InferenceVersion,
+     ModelName,
+ )
+-from .services.curves import normalize_context, normalize_prefill
++from .services.curves import normalize_capacity, normalize_context, normalize_prefill
+ from .services.grouping import group_key_for
+ from .services.launch_flags import parse
+ from .services.reference_profiles import classify_profile
+@@ -225,6 +227,19 @@ class BenchmarkResultSerializer(serializers.ModelSerializer):
+         """То же для лестницы префилла: серия повторов сворачивается к разбросу."""
+         return normalize_prefill(value)
+ 
++    def validate_capacity_curve(self, value):
++        return normalize_capacity(value)
++
++    def validate_capacity_peak_tps(self, value):
++        if value is not None and (not math.isfinite(value) or value < 0):
++            raise serializers.ValidationError("Ожидается конечная неотрицательная скорость")
++        return value
++
++    def validate_capacity_user_drop(self, value):
++        if value is not None and (not math.isfinite(value) or value > 100):
++            raise serializers.ValidationError("Ожидается конечное изменение скорости до 100%")
++        return value
++
+     class Meta:
+         model = BenchmarkResult
+         fields = [
+@@ -271,6 +286,11 @@ class BenchmarkResultSerializer(serializers.ModelSerializer):
+             "context_decode_falloff",
+             "context_curve",
+             "prefill_curve",
++            "capacity_curve",
++            "capacity_at_itl",
++            "capacity_peak_tps",
++            "capacity_peak_batch",
++            "capacity_user_drop",
+             "quality_score",
+             "quality_so",
+             "quality_tasks",
+@@ -334,6 +354,7 @@ HEAVY_DETAIL_FIELDS = (
+     "determinism_notes",
+     "context_curve",
+     "prefill_curve",
++    "capacity_curve",
+ )
+ 
+ 
+@@ -353,6 +374,40 @@ class BenchmarkResultListSerializer(BenchmarkResultSerializer):
+         ]
+ 
+ 
++class CapacityResultSerializer(BenchmarkResultSerializer):
++    """Кривая и сведения о стенде для сравнения измеренных сборок одной модели."""
++
++    environment = serializers.SerializerMethodField()
++    fact_fields = {
++        "engine_kv_cache": ("dtype", "capacity_tokens", "max_concurrency", "block_size",
++                            "prefix_caching", "bytes_per_token", "source"),
++        "engine_spec_decode": ("enabled", "method", "draft_length", "drafts", "draft_tokens",
++                               "accepted_tokens", "acceptance", "tokens_per_step", "source"),
++    }
++
++    def get_environment(self, obj):
++        snapshot = obj.environment
++        if not isinstance(snapshot, dict):
++            return {}
++        facts = {}
++        for key, names in self.fact_fields.items():
++            values = snapshot.get(key)
++            if isinstance(values, dict):
++                facts[key] = {
++                    name: values[name] for name in names if name in values
++                    and (values[name] is None or isinstance(values[name], (str, int, float)))
++                }
++        return facts
++
++    class Meta(BenchmarkResultSerializer.Meta):
++        fields = [
++            "id", "base_model", "model_name_display", "inference_display",
++            "inference_version_display", "gpu_configs", "created_at", "quantization",
++            "measure_mode", "methodology_version", "environment", "capacity_curve", "capacity_at_itl",
++            "capacity_peak_tps", "capacity_peak_batch", "capacity_user_drop",
++        ]
++
++
+ class BenchmarkResultSeoSerializer(BenchmarkResultSerializer):
+     """Полный набор данных для ИИ-агента: то же самое + служебные поля модерации.
+ 
+diff --git a/backend/school/benchmark/services/curves.py b/backend/school/benchmark/services/curves.py
+index 49a8038..7f8c2c7 100644
+--- a/backend/school/benchmark/services/curves.py
++++ b/backend/school/benchmark/services/curves.py
+@@ -24,6 +24,7 @@
+ """
+ 
+ import json
++import sys
+ 
+ from rest_framework import serializers
+ 
+@@ -196,3 +197,64 @@ def normalize_prefill(value):
+             раздут.
+     """
+     return _normalize(value, _prefill_point)
++
++
++def _capacity_int(value, field, minimum=0):
++    if type(value) is not int or not minimum <= value <= 2**63 - 1:
++        raise serializers.ValidationError(f"{field}: ожидается целое число от {minimum} в пределах int64")
++    return value
++
++
++def _capacity_point(raw):
++    if not isinstance(raw, dict):
++        raise serializers.ValidationError("Ступень должна быть объектом")
++    point = {"concurrency": _capacity_int(raw.get("concurrency"), "concurrency", 1)}
++    for field in ("attempted", "failed", "engine_running_max", "engine_waiting_max"):
++        if field in raw:
++            if raw[field] is None and field.startswith("engine_"):
++                point[field] = None
++            else:
++                point[field] = _capacity_int(raw[field], field)
++    if point.get("failed", 0) > point.get("attempted", 0):
++        raise serializers.ValidationError("Число ошибок превышает число запросов")
++    if "over_slots" in raw:
++        if not isinstance(raw["over_slots"], bool):
++            raise serializers.ValidationError("over_slots: ожидается логическое значение")
++        point["over_slots"] = raw["over_slots"]
++    for field in ("per_user_tps", "aggregate_tps", "ttft_p50", "ttft_p95",
++                  "itl_p50", "itl_p95", "itl_p99", "tokens_per_chunk",
++                  "burst_share", "wave_seconds"):
++        if field in raw:
++            number = _optional_number(raw[field], field)
++            if number is not None and (not 0 <= number <= sys.float_info.max
++                                       or (field == "burst_share" and number > 1)):
++                raise serializers.ValidationError(f"{field}: значение вне допустимого диапазона")
++            point[field] = number
++    return point
++
++
++def normalize_capacity(value):
++    """Оставляет публичные измерения и параметры для повторного расчёта ёмкости."""
++    if value is None:
++        return None
++    if not isinstance(value, dict) or not isinstance(value.get("steps"), list):
++        raise serializers.ValidationError("Ожидается объект со списком steps")
++    if (len(value["steps"]) > MAX_POINTS
++            or len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > MAX_BYTES):
++        raise serializers.ValidationError("Лестница превышает ограничение размера")
++    if not value["steps"]:
++        return None
++    steps = sorted((_capacity_point(raw) for raw in value["steps"]),
++                   key=lambda point: point["concurrency"])
++    if len({point["concurrency"] for point in steps}) != len(steps):
++        raise serializers.ValidationError("Уровни параллельности должны быть уникальны")
++    result = {"steps": steps}
++    for key in ("replica_gpus", "kv_capacity_tokens", "slots", "observed_slots"):
++        if key in value:
++            result[key] = None if value[key] is None else _capacity_int(value[key], key, 1)
++    if "slots_source" in value:
++        source = value["slots_source"]
++        if source is not None and (not isinstance(source, str) or len(source) > 128):
++            raise serializers.ValidationError("slots_source: ожидается короткая строка")
++        result["slots_source"] = source
++    return result
+diff --git a/backend/school/benchmark/tests/test_results_api.py b/backend/school/benchmark/tests/test_results_api.py
+index b765927..abb65c8 100644
+--- a/backend/school/benchmark/tests/test_results_api.py
++++ b/backend/school/benchmark/tests/test_results_api.py
+@@ -17,6 +17,93 @@ pytestmark = pytest.mark.django_db
+ 
+ RESULTS_URL = "/api/benchmark/results/"
+ 
++# Ступени с сохранённым признаком очереди и пробелами в наблюдениях движка.
++CAPACITY_CURVE = {
++    "replica_gpus": 2, "kv_capacity_tokens": 406833, "slots": 4,
++    "slots_source": "launch", "observed_slots": 4,
++    "steps": [
++        {"concurrency": 1, "attempted": 3, "failed": 0, "ttft_p50": 0.1,
++         "ttft_p95": 0.2, "itl_p95": 0.05, "tokens_per_chunk": 1.0,
++         "burst_share": 0.0, "per_user_tps": 18.0, "aggregate_tps": 18.0,
++         "engine_running_max": None, "engine_waiting_max": None},
++        {"concurrency": 8, "attempted": 24, "failed": 1, "over_slots": True,
++         "aggregate_tps": 50.0, "engine_running_max": 4, "engine_waiting_max": 4},
++    ],
++}
++CAPACITY_METRICS = {
++    "capacity_at_itl": 0, "capacity_user_drop": 0.0,
++    "capacity_peak_batch": 1, "capacity_peak_tps": 18.0,
++}
++
++
++def test_capacity_curve_roundtrip_and_filtered_comparison(author_client, base_payload, refs):
++    base = BaseModelFactory()
++    model = refs["model_name"]
++    model.base_model = base
++    model.save(update_fields=["base_model"])
++    facts = {"engine_kv_cache": {"dtype": "fp8", "capacity_tokens": 406833},
++             "engine_spec_decode": {"draft_tokens": 3}}
++    full_facts = {**facts, "engine_kv_cache": {**facts["engine_kv_cache"],
++                                                "unrelated": {"extra": "ignored in comparison"}}}
++    payload = {**base_payload, **CAPACITY_METRICS, "capacity_curve": CAPACITY_CURVE,
++               "methodology_version": 4, "measure_mode": "network",
++               "environment": {**full_facts, "os": "Ubuntu 22.04"}}
++    measured = author_client.post(RESULTS_URL, payload, format="json")
++    assert measured.status_code == 201, measured.data
++    result = BenchmarkResult.objects.get(pk=measured.data["id"])
++    for field, value in CAPACITY_METRICS.items():
++        assert measured.data[field] == getattr(result, field) == value
++    for source, saved in zip(CAPACITY_CURVE["steps"], result.capacity_curve["steps"], strict=True):
++        assert all(saved[key] == value for key, value in source.items())
++    assert result.capacity_curve["replica_gpus"] == 2
++    assert result.capacity_curve["kv_capacity_tokens"] == 406833
++
++    legacy = author_client.post(RESULTS_URL, base_payload, format="json")
++    assert legacy.status_code == 201 and legacy.data["capacity_curve"] is None
++    other = ModelNameFactory(base_model=BaseModelFactory())
++    BenchmarkResultFactory(model_name=other, capacity_curve=result.capacity_curve)
++    public = APIClient()
++    listed = public.get(RESULTS_URL)
++    assert listed.status_code == 200 and all("capacity_curve" not in r for r in listed.data)
++    url = f"{RESULTS_URL}?base_model={base.pk}&include=capacity"
++    response = public.get(url)
++    assert response.status_code == 200, response.data
++    assert [r["id"] for r in response.data] == [result.pk]
++    row = response.data[0]
++    assert row["model_name_display"] == model.name
++    assert row["inference_display"] == refs["inference"].name
++    assert row["gpu_configs"][0]["count"] == 2
++    assert row["capacity_curve"] == result.capacity_curve
++    assert row["environment"] == facts
++    assert row["methodology_version"] == 4 and row["measure_mode"] == "network"
++    assert "ip_address" not in row and "user_agent" not in row
++
++    patch_url = f"{RESULTS_URL}{result.pk}/"
++    detail = public.get(patch_url)
++    assert detail.status_code == 200 and detail.data["environment"] == payload["environment"]
++    changed = author_client.patch(patch_url, {"capacity_curve": None}, format="json")
++    assert changed.status_code == 200 and changed.data["capacity_curve"] is None
++    assert public.get(url).data == []
++
++
++@pytest.mark.parametrize("curve", [
++    {"steps": [{"concurrency": 1}, {"concurrency": 1}]},
++    {"steps": [{"concurrency": True}]},
++    {"steps": [{"concurrency": 1, "failed": -1}]},
++    {"steps": [{"concurrency": 1, "itl_p95": "NaN"}]},
++    {"steps": [{"concurrency": 1}], "replica_gpus": -1},
++    {"steps": [{"concurrency": n} for n in range(1, 80)]},
++    "wrong shape",
++])
++def test_invalid_capacity_curve_rejected_atomically(author_client, base_payload, curve):
++    response = author_client.post(RESULTS_URL, {**base_payload, "capacity_curve": curve}, format="json")
++    assert response.status_code == 400 and "capacity_curve" in str(response.data)
++    assert not BenchmarkResult.objects.exists()
++
++
++def test_capacity_expansion_requires_base_model():
++    assert APIClient().get(RESULTS_URL, {"include": "capacity"}).status_code == 400
++
+ # Метрики латентности и кэша префикса, которые шлёт настольное приложение
+ # (src/benchmark.py::EXTENDED_METRIC_FIELDS)
+ EXTENDED_METRICS = {
+diff --git a/backend/school/benchmark/views.py b/backend/school/benchmark/views.py
+index b5dd243..3186a80 100644
+--- a/backend/school/benchmark/views.py
++++ b/backend/school/benchmark/views.py
+@@ -27,6 +27,7 @@ from .serializers import (
+     BenchmarkResultListSerializer,
+     BenchmarkResultSeoSerializer,
+     BenchmarkResultSerializer,
++    CapacityResultSerializer,
+     GpuModelSerializer,
+     InferenceTypeSerializer,
+     InferenceVersionSerializer,
+@@ -306,7 +307,13 @@ class BenchmarkResultListCreateView(APIView):
+             .prefetch_related("benchmark_gpus__gpu_model")
+             .filter(**self.build_filters(request.query_params))
+         )
+-        serializer = BenchmarkResultListSerializer(results, many=True)
++        if request.query_params.get("include") == "capacity":
++            if not request.query_params.get("base_model"):
++                raise ValidationError({"base_model": "Для подбора укажите ID базовой модели."})
++            results = results.filter(capacity_curve__isnull=False)
++            serializer = CapacityResultSerializer(results, many=True)
++        else:
++            serializer = BenchmarkResultListSerializer(results, many=True)
+         return Response(serializer.data)
+ 
+     def post(self, request):
+diff --git a/docs/backend/index.md b/docs/backend/index.md
+index 817ff9a..dc937a5 100644
+--- a/docs/backend/index.md
++++ b/docs/backend/index.md
+@@ -607,10 +607,19 @@ SEO-поля повторяют `blog.Post` (`title_seo`, `slug`, `desk`, `keywo
+     страница `/benchmarks/` читает анонимно. Список отдаёт
+     `BenchmarkResultListSerializer` — то же самое **без тяжёлого JSON**
+     (`environment`, `meta_sources`, `determinism_notes`, `context_curve`,
+-    `prefill_curve`): страница забирает все строки разом, и снимок окружения
++    `prefill_curve`, `capacity_curve`): страница забирает все строки разом, и снимок окружения
+     в каждой из них — лишний вес. Короткие метки
+     прогона (`environment_mismatch`, `errors`) в списке остаются: прогон с
+     расхождением нельзя молча ставить в один ряд с исправным.
++  - Для сравнения стендов используется публичный `GET /api/benchmark/results/?base_model=<id>&include=capacity`.
++    Он возвращает массив замеров этой базовой модели с нагрузочной кривой, конфигурацией GPU,
++    именем сборки, версией методики и опубликованными фактами о KV-кэше и спекуляции.
++    Кривая `capacity_curve` содержит `steps` и дополнительные сведения о числе GPU в реплике,
++    ёмкости KV и слотах. На каждой ступени записаны параллельность, задержки в секундах,
++    скорости в токенах в секунду, число попыток и ошибок, признаки очереди и пакетной выдачи.
++    POST и PATCH сохраняют кривую и четыре сводных измерения: `capacity_at_itl`,
++    `capacity_peak_tps`, `capacity_peak_batch`, `capacity_user_drop`. У старых результатов
++    эти поля равны null; нулевая измеренная ёмкость сохраняется числом.
+   - `GET /api/benchmark/results/<id>/` **читается анонимно** (правка — автору строки
+     и суперпользователю, удаление — по-прежнему только суперпользователю): это
+     карточка прогона `/benchmarks/run/<id>/`, заменившая модальное окно витрины.
+diff --git a/backend/school/benchmark/migrations/0016_capacity_curve.py b/backend/school/benchmark/migrations/0016_capacity_curve.py
+new file mode 100644
+index 0000000..b4cba32
+--- /dev/null
++++ b/backend/school/benchmark/migrations/0016_capacity_curve.py
+@@ -0,0 +1,38 @@
++# Generated by Django 5.2.5 on 2026-11-21 04:58
++
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ('benchmark', '0015_base_model_page_content'),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name='benchmarkresult',
++            name='capacity_at_itl',
++            field=models.PositiveIntegerField(blank=True, null=True, verbose_name='Ёмкость при ITL до 50 мс'),
++        ),
++        migrations.AddField(
++            model_name='benchmarkresult',
++            name='capacity_curve',
++            field=models.JSONField(blank=True, null=True, verbose_name='Лестница параллельности'),
++        ),
++        migrations.AddField(
++            model_name='benchmarkresult',
++            name='capacity_peak_batch',
++            field=models.PositiveIntegerField(blank=True, null=True, verbose_name='Батч пиковой скорости'),
++        ),
++        migrations.AddField(
++            model_name='benchmarkresult',
++            name='capacity_peak_tps',
++            field=models.FloatField(blank=True, null=True, verbose_name='Пиковая суммарная скорость, ток/с'),
++        ),
++        migrations.AddField(
++            model_name='benchmarkresult',
++            name='capacity_user_drop',
++            field=models.FloatField(blank=True, null=True, verbose_name='Падение скорости на пользователя, %'),
++        ),
++    ]
+diff --git a/docs/exec-plans/completed/dev/benchmark-capacity-curves.md b/docs/exec-plans/completed/dev/benchmark-capacity-curves.md
+new file mode 100644
+index 0000000..1a8177c
+--- /dev/null
++++ b/docs/exec-plans/completed/dev/benchmark-capacity-curves.md
+@@ -0,0 +1,11 @@
++# Benchmark capacity curves
++
++The desktop calculator uses measured streaming-concurrency curves to compare GPU configurations for the same base model under a common latency target.
++
++1. Add API tests in `backend/school/benchmark/tests/test_results_api.py`. Verify an authenticated write, a public detail read, a base-model-filtered capacity list and rejection of invalid measurements. Observe failures before implementation.
++2. Add four nullable summary measurements and a nullable JSON curve to `BenchmarkResult`. Make migration 0016 additive so old results remain readable.
++3. Validate the public curve at ingestion. Keep concurrency, measured intervals, failure counters, memory capacity and replica size. Reject duplicate batch sizes and oversized payloads.
++4. Extend the existing list with `?base_model=<id>&include=capacity`. Only rows with a measured curve for that base model belong in the response. Preserve the existing lightweight list for all other callers.
++5. Verify the benchmark API suite and migration consistency. Document the query in `docs/backend/index.md`.
++
++Completed on 2026-11-21. The nine new tests failed on the unmodified API, then all 209 benchmark tests passed. The isolated test database applied migration 0016 and Django detected no pending benchmark migrations. A desktop vLLM fixture with four concurrency steps survived the POST and GET round trip with the same capacity calculation.

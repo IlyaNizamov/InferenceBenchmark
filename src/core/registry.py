@@ -24,7 +24,9 @@ from core.agent_trajectory import (
     AgentTrajectoryTester,
     step_details,
 )
+from core.concurrency import ITL_THRESHOLD_S, ConcurrencyTester, curve as concurrency_curve
 from core.context import RunContext
+from core.launch_flags import parse_launch
 from core.context_scaling import ContextScalingTester, curves, falloff_details
 from core.metrics import Stats
 from core.prefix_cache import PrefixCacheTester
@@ -580,6 +582,101 @@ def _run_quality(context: RunContext) -> TestOutcome:
 
     return TestOutcome(status=status, metrics=metrics, details=details,
                        reason="; ".join(skipped), error=quality.error)
+
+
+def _run_concurrency(context: RunContext) -> TestOutcome:
+    """
+    Ёмкость реплики: лестница параллельности
+
+    Число слотов берётся до первой ступени: ступень сверх слотов меряет
+    очередь, и без слотов её не опознать. Источников два, по убыванию
+    доверия: что объявил движок (`/props` у llama.cpp) и строка запуска
+    (`--max-num-seqs` у vLLM — по API он слотов не отдаёт). Нет ни того,
+    ни другого — тест всё равно идёт, лестницу тогда ограничивают очередь
+    движка, бюджет и полка.
+    """
+    context.report("Запуск лестницы параллельности (ёмкость реплики)...")
+    launch = parse_launch(context.config.launch)
+    slots, slots_source = context.engine_info.slots, "движок"
+    if slots is None and launch.slots:
+        slots, slots_source = launch.slots, f"строка запуска ({launch.slots_flag})"
+        context.report(f"Слоты взяты из строки запуска: {launch.slots_flag} {slots}")
+    elif slots is None:
+        slots_source = ""
+
+    tester = ConcurrencyTester(context.config.base_url, context.config.model,
+                               context.config.api_key, sampling=context.sampling)
+    try:
+        ladder = tester.run(context.run_id, slots=slots, progress=context.report)
+    finally:
+        tester.close()
+
+    peak = ladder.peak
+    metrics: Dict[str, object] = {
+        'capacity_at_itl': ladder.capacity,
+        'capacity_peak_tps': peak.aggregate_tps if peak else None,
+        'capacity_peak_batch': peak.concurrency if peak else None,
+        'capacity_user_drop': ladder.user_drop,
+    }
+    details = {
+        # Кривая целиком: в CSV ей не место, там одна строка на прогон
+        'curve': concurrency_curve(ladder),
+        'ladder': list(ladder.ladder),
+        'slots': slots,
+        'itl_threshold_ms': ITL_THRESHOLD_S * 1000,
+        'stopped_reason': ladder.stopped_reason,
+        'determinism_guaranteed': ladder.determinism_guaranteed,
+        'slots_source': slots_source,
+        # Слоты, которые движок показал под нагрузкой — проверка тому, что
+        # объявлено или написано в строке запуска
+        'observed_slots': ladder.observed_slots,
+        # Сколько карт в реплике: ёмкость считается на реплику, и без этого
+        # «4 пользователя» при TP 2 прочитались бы как 4 на карту
+        'replica_gpus': launch.replica_gpus,
+        # Спекуляция на запросах теста: она объясняет «ITL по чанкам» —
+        # в чанке приходит столько токенов, сколько принято за шаг
+        'spec_decode': ladder.spec_decode.to_dict() if ladder.spec_decode else None,
+    }
+
+    if not ladder.available or not ladder.steps:
+        status = STATUS_FAILED
+    elif not all(step.complete for step in ladder.steps):
+        # Ступени снизу посчитаны и в ёмкость идут, но кривая оборвана
+        # отказом движка, а не бюджетом или полкой: класть её на один график
+        # с полными нельзя
+        status = STATUS_UNRELIABLE
+    elif ladder.capacity is None:
+        # Суммарная скорость и TTFT честные, а время между токенами нет
+        # ни на одной ступени: чанки приходили пачкой, и порог ёмкости
+        # сравнивать не с чем
+        status = STATUS_UNRELIABLE
+    else:
+        status = STATUS_OK
+
+    reason = ladder.stopped_reason
+    observed = ladder.observed_slots
+    if slots and observed and observed != slots:
+        # Строку запуска вводят руками, и она могла устареть: движок
+        # перезапустили с другим флагом, а поле на «Параметрах» осталось
+        reason = (f"слотов по источнику «{slots_source}» {slots}, а движок держал "
+                  f"в работе {observed}; " + reason)
+    if ladder.buffered_steps:
+        steps = ", ".join(str(n) for n in ladder.buffered_steps)
+        reason = (f"на ступенях {steps} поток пришёл пачкой — время между "
+                  "токенами там не измерено, ёмкость считается по остальным; "
+                  + reason)
+
+    return TestOutcome(status=status, metrics=metrics, details=details,
+                       reason=reason, error=ladder.error)
+
+
+def _single_slot(context: RunContext) -> str:
+    """У движка один слот — лестницы нет, есть одна ступень"""
+    if context.engine_info.slots == 1:
+        return ("движок объявил один слот: одновременных запросов он не батчит, "
+                "лестница свелась бы к одной ступени, а её уже померил "
+                "последовательный тест")
+    return ""
 
 
 def _no_context_for_trajectory(context: RunContext) -> str:
@@ -1387,6 +1484,82 @@ TESTS: Tuple[TestSpec, ...] = (
         ),
         run=_run_agent_trajectory,
         skip_reason=_no_context_for_trajectory,
+        default_enabled=False,
+    ),
+    TestSpec(
+        id="concurrency",
+        title="Ёмкость: лестница параллельности",
+        short_title="ёмкость",
+        description=(
+            "Одновременные запросы ступенями 1, 2, 4 … 64: как суммарная скорость "
+            "сервера и скорость каждого пользователя меняются с ростом батча. "
+            "Даёт ёмкость реплики — сколько пользователей она держит, пока каждый "
+            "видит не меньше 20 ток/сек."
+        ),
+        explainer=(
+            "Тест отвечает на вопрос, ради которого обычно и затевают замер: "
+            "сколько людей одновременно выдержит одна реплика, прежде чем текст "
+            "начнёт ползти по экрану медленнее, чем его читают. На каждой "
+            "ступени ровно столько запросов уходит одновременно, сколько написано "
+            "на ступени, и так дважды; следующая ступень начинается после "
+            "предыдущей. Пока батч маленький, карта почти всё время ждёт, пока "
+            "из памяти приедут веса, и лишние пользователи достаются ей почти "
+            "даром: суммарная скорость растёт, скорость каждого почти не падает. "
+            "Дальше она упирается в вычисления или в число слотов движка — "
+            "суммарная скорость выходит на полку, а каждый пользователь получает "
+            "всё меньше. Время между токенами снимается внутри каждого ответа, "
+            "и в зачёт идёт его 95-й перцентиль: среднее прячет рывки, которые "
+            "видит каждый. Ёмкость — наибольший батч, при котором этот перцентиль "
+            "не больше 50 мс, то есть не меньше 20 ток/сек на пользователя. "
+            "Ступень сверх числа слотов движка делается одна и помечается: там "
+            "половина запросов стоит в очереди, и в ёмкость она не идёт. Если "
+            "ёмкость упёрлась в слоты при запасе по скорости — лечится это "
+            "настройкой запуска, а не второй картой."
+        ),
+        metrics=(
+            MetricSpec(
+                key='capacity_at_itl',
+                portal_mode=PORTAL_EXTENDED, portal_field='capacity_at_itl',
+                column='Ёмкость при ITL ≤ 50 мс (запросов)',
+                title="Ёмкость при ITL ≤ 50 мс",
+                unit="запросов", digits=0,
+                hint="Сколько одновременных запросов реплика держит, пока 95% "
+                     "интервалов между токенами укладываются в 50 мс — то есть каждый "
+                     "пользователь видит не меньше 20 ток/сек. Ноль — даже один "
+                     "пользователь получает текст медленнее порога.",
+            ),
+            MetricSpec(
+                key='capacity_peak_tps',
+                portal_mode=PORTAL_EXTENDED, portal_field='capacity_peak_tps',
+                column='Пиковая суммарная скорость (ток/сек)',
+                title="Пиковая суммарная скорость",
+                unit="ток/сек", digits=1,
+                hint="Наибольшая суммарная скорость сервера на лестнице — потолок "
+                     "пропускной способности реплики, без ступени сверх слотов.",
+            ),
+            MetricSpec(
+                key='capacity_peak_batch',
+                portal_mode=PORTAL_EXTENDED, portal_field='capacity_peak_batch',
+                column='Батч пиковой скорости',
+                title="Батч пиковой скорости",
+                unit="запросов", digits=0,
+                hint="На скольких одновременных запросах достигнута пиковая "
+                     "суммарная скорость.",
+            ),
+            MetricSpec(
+                key='capacity_user_drop',
+                portal_mode=PORTAL_EXTENDED, portal_field='capacity_user_drop',
+                column='Падение скорости на пользователя (%)',
+                title="Падение скорости на пользователя",
+                unit="%", digits=1,
+                lower_is_better=True,
+                hint="Насколько каждый пользователь получает текст медленнее "
+                     "на батче пиковой скорости, чем в одиночку. Цена пиковой "
+                     "пропускной способности.",
+            ),
+        ),
+        run=_run_concurrency,
+        skip_reason=_single_slot,
         default_enabled=False,
     ),
 )

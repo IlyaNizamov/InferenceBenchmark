@@ -372,6 +372,42 @@ class GpuHardware:
         }
 
 
+class SetupNote(str):
+    """
+    Заметка о настройке стенда: чего на машине не хватает, чтобы снимок был полнее
+
+    Заметки паспорта бывают двух родов, и путать их нельзя. «Тайминги ОЗУ
+    неизвестны: модуль работает на 3266 MT/s, а в SPD такого профиля нет» —
+    факт о машине: он объясняет пустое поле и уместен везде, где показан сам
+    паспорт. «Нужна копия `core/umc.py` в `/usr/local/sbin` и правило sudoers
+    на …» — записка владельцу стенда: она называет пути его машины, команды,
+    которые надо выполнить, и никому, кроме него, не адресована.
+
+    Разница стала важной, когда снимок поехал на портал: прогон там публичный,
+    и инструкция по настройке чужой машины на витрине бенчмарка оказалась зря.
+    Помечает заметку тот, кто её пишет, — разбирать готовый текст поиском
+    подстрок нельзя: «sudoers» встречается и в объяснении, и в самой
+    инструкции, а формулировки правятся.
+
+    Остаётся обычной строкой: её печатают, склеивают и кладут в JSON наравне
+    с прочими, и ни один потребитель об этом типе знать не обязан.
+    """
+
+
+def split_notes(notes: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """
+    Разводит заметки на факты о стенде и инструкции его владельцу
+
+    Returns:
+        (факты, инструкции) — в исходном порядке внутри каждого списка
+    """
+    facts: List[str] = []
+    setup: List[str] = []
+    for note in notes:
+        (setup if isinstance(note, SetupNote) else facts).append(note)
+    return facts, setup
+
+
 @dataclass
 class Hardware:
     """Паспорт машины целиком"""
@@ -383,6 +419,10 @@ class Hardware:
     # Почему то или иное поле осталось пустым. Без этого «частота ОЗУ
     # неизвестна» неотличимо от «правила sudo для dmidecode нет»
     notes: List[str] = field(default_factory=list)
+    # Что доустановить или настроить на самой машине, чтобы снимок стал полнее
+    # (см. `SetupNote`). Держатся отдельно от фактов: наружу, на портал, едут
+    # только факты — инструкция с путями чужой машины читателю ни к чему
+    setup_notes: List[str] = field(default_factory=list)
 
     def gpu_by_index(self, index: int) -> Optional[GpuHardware]:
         """Карта по номеру `nvidia-smi` или None"""
@@ -399,6 +439,7 @@ class Hardware:
             "memory": self.memory.to_dict(),
             "gpus": [card.to_dict() for card in self.gpus],
             "notes": list(self.notes),
+            "setup_notes": list(self.setup_notes),
         }
 
 
@@ -789,10 +830,10 @@ def read_dmidecode() -> Tuple[str, str]:
     if out:
         return out, ""
 
-    return "", ("dmidecode недоступен: тип, частота и раскладка модулей ОЗУ "
-                "остались неизвестны. Читать SMBIOS может только root — нужно "
-                "правило sudoers на команду "
-                f"«{' '.join(DMIDECODE_ARGS)}»")
+    return "", SetupNote(
+        "dmidecode недоступен: тип, частота и раскладка модулей ОЗУ "
+        "остались неизвестны. Читать SMBIOS может только root — нужно "
+        f"правило sudoers на команду «{' '.join(DMIDECODE_ARGS)}»")
 
 
 def read_spd_dumps() -> Tuple[List[bytes], str]:
@@ -809,9 +850,10 @@ def read_spd_dumps() -> Tuple[List[bytes], str]:
     paths = sorted(glob.glob("/sys/bus/i2c/drivers/ee1004/*/eeprom")
                    + glob.glob("/sys/bus/i2c/drivers/spd5118/*/eeprom"))
     if not paths:
-        return [], ("тайминги ОЗУ не прочитаны: нет ни одного файла SPD. "
-                    "Нужен драйвер микросхемы модуля — «modprobe ee1004» "
-                    "для DDR4 или «modprobe spd5118» для DDR5")
+        return [], SetupNote(
+            "тайминги ОЗУ не прочитаны: нет ни одного файла SPD. "
+            "Нужен драйвер микросхемы модуля — «modprobe ee1004» "
+            "для DDR4 или «modprobe spd5118» для DDR5")
 
     dumps: List[bytes] = []
     denied = False
@@ -825,12 +867,13 @@ def read_spd_dumps() -> Tuple[List[bytes], str]:
             logger.info("SPD %s не прочитан: %s", path, type(e).__name__)
 
     if not dumps and denied:
-        return [], ("тайминги ОЗУ не прочитаны: файлы SPD доступны только "
-                    "root, а сервис запущен от обычного пользователя")
+        return [], SetupNote(
+            "тайминги ОЗУ не прочитаны: файлы SPD доступны только "
+            "root, а сервис запущен от обычного пользователя")
     return dumps, ""
 
 
-def read_memory_profiles() -> Tuple[List[List[MemoryTimings]], str]:
+def read_memory_profiles() -> Tuple[List[List[MemoryTimings]], List[str]]:
     """
     Профили всех модулей, у которых удалось прочитать SPD
 
@@ -838,8 +881,12 @@ def read_memory_profiles() -> Tuple[List[List[MemoryTimings]], str]:
     Какой из них работает, здесь неизвестно: это решает BIOS, и опознаётся
     профиль позже, по рабочей частоте из SMBIOS.
 
+    Заметки возвращаются списком, а не склеенной строкой: среди них бывает и
+    факт о памяти, и записка владельцу стенда (`SetupNote`), а склейка через
+    разделитель обе превращает в одну безымянную строку.
+
     Returns:
-        (профили по модулям, заметка)
+        (профили по модулям, заметки)
     """
     dumps, note = read_spd_dumps()
     profile_sets: List[List[MemoryTimings]] = []
@@ -854,7 +901,7 @@ def read_memory_profiles() -> Tuple[List[List[MemoryTimings]], str]:
     if dumps and not profile_sets:
         notes.append("SPD прочитан, но не разобран: тип памяти в дампе "
                      "не DDR4 и не DDR5")
-    return profile_sets, "; ".join(notes)
+    return profile_sets, notes
 
 
 def apply_controller_timings(memory: Memory) -> List[str]:
@@ -872,7 +919,11 @@ def apply_controller_timings(memory: Memory) -> List[str]:
     notes: List[str] = []
     timings, note = read_controller_timings(memory.kind)
     if note:
-        notes.append(note)
+        # `core/umc.py` живёт на стандартной библиотеке и про `SetupNote` не
+        # знает намеренно: он же работает самостоятельной читалкой под sudo.
+        # Заметка оттуда всегда одна по смыслу — чего не хватает, чтобы
+        # прочитать регистры, — и помечается здесь
+        notes.append(SetupNote(note))
     if timings is None:
         return notes
 
@@ -1194,6 +1245,10 @@ def collect_hardware(memory_bench: bool = False,
     """
     hardware = Hardware()
 
+    # Заметки копятся одним списком и разводятся по двум в самом конце:
+    # помечает их источник (`SetupNote`), а раскладка — дело одного места
+    notes: List[str] = []
+
     if platform.system() != "Linux":
         hardware.notes.append(
             f"паспорт железа снимается на Linux, а здесь {platform.system()}: "
@@ -1205,7 +1260,7 @@ def collect_hardware(memory_bench: bool = False,
 
     dmi_text, dmi_note = read_dmidecode()
     if dmi_note:
-        hardware.notes.append(dmi_note)
+        notes.append(dmi_note)
 
     sections = parse_dmi_sections(dmi_text) if dmi_text else []
     if sections:
@@ -1219,14 +1274,13 @@ def collect_hardware(memory_bench: bool = False,
 
     hardware.memory.total_mb = read_memory_total()
     if hardware.memory.total_mb is None:
-        hardware.notes.append("объём ОЗУ не прочитан: /proc/meminfo недоступен")
+        notes.append("объём ОЗУ не прочитан: /proc/meminfo недоступен")
 
     # Тайминги лежат в SPD самого модуля, и в SMBIOS их нет вовсе. Сопоставление
     # идёт по партномеру: слот знает SMBIOS, шину i2c — драйвер SPD, и связать
     # их напрямую нечем
-    profile_sets, timings_note = read_memory_profiles()
-    if timings_note:
-        hardware.notes.append(timings_note)
+    profile_sets, timings_notes = read_memory_profiles()
+    notes.extend(timings_notes)
     if profile_sets:
         matched = match_profiles(hardware.memory.modules, profile_sets)
         if matched:
@@ -1236,31 +1290,29 @@ def collect_hardware(memory_bench: bool = False,
         else:
             # Планки прочитались, но с модулями SMBIOS не сошлись: показать
             # их всё равно надо — это те же планки, просто ключ не совпал
-            hardware.notes.append(
+            notes.append(
                 f"SPD прочитан у {len(profile_sets)} модул(ей), но партномера "
                 "не совпали с SMBIOS: тайминги показаны без привязки к слотам")
             for module, profiles in zip(hardware.memory.modules, profile_sets):
                 module.profiles = list(profiles)
 
         # Какой из профилей SPD включён в BIOS, знает только рабочая частота
-        for note in apply_memory_profiles(hardware.memory.modules):
-            hardware.notes.append(note)
+        notes.extend(apply_memory_profiles(hardware.memory.modules))
 
     # Последняя инстанция — сам контроллер памяти: в нём видно и включённый
     # профиль, и правки руками, и то, что плата урезала сама
-    for note in apply_controller_timings(hardware.memory):
-        hardware.notes.append(note)
+    notes.extend(apply_controller_timings(hardware.memory))
 
     if memory_bench:
         options = dict(bench_options or {})
         hardware.memory.bandwidth = measure_memory_bandwidth(**options)
         if hardware.memory.bandwidth.error:
-            hardware.notes.append("замер пропускной способности памяти "
-                                  f"не состоялся: {hardware.memory.bandwidth.error}")
+            notes.append("замер пропускной способности памяти "
+                         f"не состоялся: {hardware.memory.bandwidth.error}")
 
     hardware.cpu, cpu_note = read_cpu()
     if cpu_note:
-        hardware.notes.append(cpu_note)
+        notes.append(cpu_note)
     # SMBIOS знает про сокет то, чего не знает ядро: паспортную максимальную
     # частоту и вендора платы для процессора
     for name, value in cpu_from_dmi(sections).items():
@@ -1269,7 +1321,9 @@ def collect_hardware(memory_bench: bool = False,
 
     cards, gpu_notes = read_gpus()
     hardware.gpus = cards
-    hardware.notes.extend(gpu_notes)
+    notes.extend(gpu_notes)
+
+    hardware.notes, hardware.setup_notes = split_notes(notes)
 
     return hardware
 

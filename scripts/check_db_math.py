@@ -3,7 +3,8 @@
 
 Проверяется главное, ради чего история переехала из CSV в SQLite: чтение
 по имени вместо позиции, дописывание колонки новой метрикой, круговой путь
-«прогон → база → результаты» без потерь, пометка отправки на портал,
+«прогон → база → результаты» без потерь, перезапись прогона поверх прежней
+строки с сохранением её номера и связи с порталом, пометка отправки на портал,
 паспорт железа по строке на карту и на модуль памяти, выгрузка в CSV
 прежнего формата.
 
@@ -267,7 +268,7 @@ print()
 print("Отправка на портал")
 
 payload = {"description": "проверка базы", "prefill_tps": 1980.0}
-db.mark_sent(run_pk, 42, payload, path=DB)
+db.mark_sent(run_pk, 42, payload, path=DB, timestamp="2026-08-17 10:00:00")
 
 item = db.list_runs(DB)[0]
 assert item['portal_id'] == 42 and item['portal_state'] == "№42"
@@ -422,6 +423,100 @@ ok(f"выгрузка осталась прежней: {len(exported)} коло�
 
 
 print()
+print("Перезапись прогона поверх прежней строки")
+
+# Тот же стенд пересняли: карта осталась одна, числа другие, набор тестов
+# другой. Строка в истории при этом должна остаться та же — вместе с номером
+# на портале, иначе следующая отправка заведёт там дубль вместо обновления
+AGAIN_ENVIRONMENT = {
+    **ENVIRONMENT,
+    "hardware": {**HARDWARE, "gpus": HARDWARE["gpus"][:1]},
+}
+AGAIN = RunResult(
+    run_id="20260818-080000",
+    started_at="2026-08-18T08:00:00",
+    finished_at="2026-08-18T08:25:00",
+    measure_mode=MODE_LOCAL,
+    target={"inference": "llama.cpp", "model": "Qwen3-Coder-30B"},
+    environment=AGAIN_ENVIRONMENT,
+    determinism={"seed": 42, "guaranteed": True, "notes": []},
+    tests={
+        'latency': TestOutcome(status=STATUS_OK, metrics={
+            'ttft_short': 0.10, 'gen_tps': 47.0,
+        }),
+        'prefill': TestOutcome(status=STATUS_OK, metrics={'prefill_tps': 2100.0}),
+    },
+)
+AGAIN_CONFIG = RunConfig(
+    inference="llama.cpp", model="Qwen3-Coder-30B",
+    base_url="http://10.10.1.32:8000/v1", description="пересняли на одной карте",
+    launch="llama-server -m /models/qwen.gguf --ctx-size 131072",
+    gpu_count=1, gpu_models=["NVIDIA RTX 6000 Ada Generation"],
+    parallel=10, runs=3, inference_version="b6200", measure_mode=MODE_LOCAL,
+    run_id="20260818-080000",
+)
+
+before = db.count_runs(DB)
+same_pk = db.update_run(run_pk, AGAIN_CONFIG, AGAIN.flat_metrics(), AGAIN,
+                        path=DB, timestamp="2026-08-18 08:25:00")
+assert same_pk == run_pk, (same_pk, run_pk)
+assert db.count_runs(DB) == before, "перезапись не заводит вторую строку"
+ok(f"замер лёг поверх строки №{run_pk}, прогонов в базе по-прежнему {before}")
+
+item = next(row for row in db.list_runs(DB) if row['id'] == run_pk)
+assert item['description'] == "пересняли на одной карте"
+assert item['prefill_tps'] == 2100.0 and item['ttft_short'] == 0.10
+assert item['gpu_models'] == "NVIDIA RTX 6000 Ada Generation"
+ok("шапка и метрики строки заменились числами нового замера")
+
+# Ровно то, ради чего перезапись и делается: связь с порталом переживает её.
+# Потеряй мы номер — на портале появилась бы вторая карточка вместо правки
+assert item['portal_id'] == 42 and item['portal_state'] == "№42"
+assert db.config_of(run_pk, DB)['portal_id'] == 42
+run_row = db.run_details(run_pk, DB)['run']
+assert run_row['portal_sent_at'] and run_row['portal_hash'] == first_hash
+ok("номер на портале, дата отправки и хэш отправленного не тронуты")
+
+# По датам видно, что на портале лежат прежние числа: сохранили позже, чем
+# отправляли. Окно по этому признаку и предлагает обновить карточку
+assert run_row['saved_at'] > run_row['portal_sent_at'], run_row['saved_at']
+ok("дата сохранения ушла вперёд даты отправки — перезапись после неё видна")
+
+details = db.run_details(run_pk, DB)
+assert len(details['gpus']) == 1, details['gpus']
+assert len(details['modules']) == 2, details['modules']
+assert set(details['tests']) == {'latency', 'prefill'}, details['tests']
+assert details['tests']['prefill']['status'] == STATUS_OK
+ok("карты, модули и статусы тестов переписаны начисто, а не задвоены")
+
+restored = db.run_result_of(run_pk, DB)
+assert restored is not None and restored.run_id == "20260818-080000"
+assert db.results_of(run_pk, DB)['prefill_tps'] == 2100.0
+assert db.results_of(run_pk, DB).get('prefill_r2') is None, \
+    "метрика, которой у нового замера нет, обязана опустеть"
+ok("полная схема прогона в базе — от нового замера, старых чисел не осталось")
+
+try:
+    db.update_run(999, AGAIN_CONFIG, AGAIN.flat_metrics(), AGAIN, path=DB)
+except ValueError:
+    ok("перезапись несуществующей строки отклонена с объяснением")
+else:
+    raise AssertionError("строки 999 в базе нет — перезаписывать нечего")
+
+# Идентификатор прогона остаётся уникальным и после перезаписи: два разных
+# замера под одним `run_id` сделали бы поиск результата невозможным
+other_pk = db.save_run(second_config, {'seq_no_so': 90.0}, None, path=DB,
+                       timestamp="2026-08-18 09:00:00")
+try:
+    db.update_run(other_pk, AGAIN_CONFIG, AGAIN.flat_metrics(), AGAIN, path=DB)
+except sqlite3.IntegrityError:
+    ok("перезапись чужим идентификатором прогона в базу не пускается")
+else:
+    raise AssertionError("идентификатор прогона обязан остаться уникальным")
+db.delete_run(other_pk, DB)
+
+
+print()
 print("Скорость копирования памяти в накопленной базе")
 
 # База версии 1 считала копирование по размеру буфера, а не по трафику
@@ -443,7 +538,7 @@ with db.session(OLD_DB) as conn:
         "SELECT mem_copy_gbps FROM hardware ORDER BY run_pk")]
     version = conn.execute("PRAGMA user_version").fetchone()[0]
 assert rows == [41.8, None], rows
-assert version == db.SCHEMA_VERSION == 2, (version, db.SCHEMA_VERSION)
+assert version == db.SCHEMA_VERSION == 3, (version, db.SCHEMA_VERSION)
 ok(f"копирование из старой базы приведено к трафику контроллера: {rows[0]} ГБ/с, "
    f"пустое осталось пустым, версия схемы {version}")
 
@@ -453,6 +548,66 @@ with db.session(OLD_DB) as conn:
                          "WHERE run_pk = 1").fetchone()["mem_copy_gbps"]
 assert again == 41.8, again
 ok("повторное открытие базы значения не трогает")
+
+
+print()
+print("Базовая модель у накопленных сборок")
+
+# База версии 2 знала только имена сборок. Открытие её новой версией обязано
+# развести имена по базовым моделям — но только там, где угадано уверенно:
+# ошибка здесь не выглядит ошибкой нигде в интерфейсе
+PLAIN_DB = TEMP / "no-base-models.db"
+OLD_NAMES = [
+    "unsloth/Qwen3.6-27B-NVFP4",
+    "nvidia/Qwen3.6-27B-NVFP4",
+    "g0chu/Qwen3.6-27B-NVFP4-gguf",
+    "qwen3.5:35b",
+    "Qwen3.8-Flash-Next",       # размера в имени нет — решает человек
+]
+with db.session(PLAIN_DB) as conn:
+    for name in OLD_NAMES:
+        conn.execute("INSERT INTO ref_models (name, created_at) VALUES (?, ?)",
+                     (name, "2026-08-01 10:00:00"))
+    conn.execute("UPDATE ref_models SET base_model_id = NULL")
+    conn.execute("PRAGMA user_version = 2")
+    conn.commit()
+
+with db.session(PLAIN_DB) as conn:
+    migrated = {row["name"]: row["base"] for row in conn.execute(
+        "SELECT m.name, b.name AS base FROM ref_models AS m "
+        "LEFT JOIN ref_base_models AS b ON b.id = m.base_model_id")}
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+
+assert version == db.SCHEMA_VERSION == 3, (version, db.SCHEMA_VERSION)
+assert migrated["unsloth/Qwen3.6-27B-NVFP4"] == "Qwen3.6-27B", migrated
+assert migrated["nvidia/Qwen3.6-27B-NVFP4"] == "Qwen3.6-27B", migrated
+assert migrated["g0chu/Qwen3.6-27B-NVFP4-gguf"] == "Qwen3.6-27B", migrated
+ok("три сборки из накопленной базы сведены к одной базовой модели «Qwen3.6-27B»")
+
+# Имя без размера базовой не получает: это может быть и сборка, и сами веса
+assert migrated["Qwen3.8-Flash-Next"] is None, migrated
+ok("неуверенно угаданное осталось пустым — его классифицирует человек")
+
+# Написание выбирается по заглавным буквам, а Ollama пишет строчными: здесь
+# другого написания в базе нет, и остаётся то, что есть
+assert migrated["qwen3.5:35b"] == "qwen3.5-35b", migrated
+ok("тег Ollama разобран: «qwen3.5:35b» → «qwen3.5-35b»")
+
+# Повторное открытие ничего не переигрывает: миграция привязана к версии,
+# а решение человека — заполненное поле — переписывать нельзя
+with db.session(PLAIN_DB) as conn:
+    conn.execute("INSERT INTO ref_models (name, created_at) VALUES (?, ?)",
+                 ("unsloth/Qwen3.8-27B-GGUF", "2026-08-29 10:00:00"))
+    conn.commit()
+with db.session(PLAIN_DB) as conn:
+    fresh = conn.execute(
+        "SELECT base_model_id FROM ref_models WHERE name = ?",
+        ("unsloth/Qwen3.8-27B-GGUF",)).fetchone()["base_model_id"]
+    count = conn.execute(
+        "SELECT COUNT(*) AS n FROM ref_base_models").fetchone()["n"]
+assert fresh is None, fresh
+assert count == 2, count
+ok("на базе новой версии миграция не повторяется: новая сборка ждёт человека")
 
 
 print()

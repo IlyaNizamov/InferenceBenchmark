@@ -21,12 +21,15 @@ sys.stderr.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from core.capacity import CapacityCurve, CapacityInput, plan_capacity  # noqa: E402
 from core.prefill import PrefillPoint, PrefillResult  # noqa: E402
 from core.registry import STATUS_OK, STATUS_UNRELIABLE, TestOutcome  # noqa: E402
 from runner.result import RunResult, jsonable  # noqa: E402
 from storage.portal import (  # noqa: E402
     EXTENDED_METRIC_FIELDS,
+    capacity_curve_payload,
     context_curve_payload,
+    extended_metrics_payload,
     prefill_curve_payload,
 )
 
@@ -121,4 +124,27 @@ ok("каждая лестница берёт свой тест и чужой н�
 
 
 print()
+print("Лестница параллельности")
+
+local = run_with("concurrency", {
+    "replica_gpus": 2, "slots": 4, "slots_source": "движок", "observed_slots": 4,
+    "curve": [{"concurrency": 1, "attempted": 2, "ttft_p50": .1, "ttft_p95": .2,
+               "itl_p95": .03, "tokens_per_chunk": 2, "per_user_tps": 40,
+               "aggregate_tps": 41, "private_message": "текст запроса"}],
+    "error": "частный адрес сервера",
+})
+local.environment["engine_kv_cache"] = {"capacity_tokens": 4000}
+on_wire = capacity_curve_payload(local)
+assert on_wire["replica_gpus"] == 2 and on_wire["kv_capacity_tokens"] == 4000
+assert on_wire["observed_slots"] == 4 and on_wire["slots_source"] == "движок"
+assert "private_message" not in on_wire["steps"][0] and "error" not in on_wire
+published = CapacityCurve.from_published(on_wire)
+assert plan_capacity(published, CapacityInput()) == plan_capacity(CapacityCurve.from_run(local), CapacityInput())
+assert not capacity_curve_payload(None)
+assert "capacity_curve" in EXTENDED_METRIC_FIELDS
+metrics = extended_metrics_payload({"capacity_at_itl": 0, "capacity_user_drop": 0.0})
+assert metrics["capacity_at_itl"] == 0 and metrics["capacity_user_drop"] == 0.0
+assert "capacity_peak_tps" not in metrics
+ok("опубликованный замер даёт тот же подбор, включая нули и ограничения стенда")
+
 print(f"Все проверки пройдены: {checks}")

@@ -31,6 +31,8 @@ from core.prefill import (  # noqa: E402
     build_prompt,
     clip_ladder,
     evaluate_points,
+    fill_segments,
+    segment_tps,
 )
 
 
@@ -152,6 +154,57 @@ assert short.prefill_tps is None, "на коротких промптах чис
 assert (max(p.ttft for p in short.points)
         - min(p.ttft for p in short.points)) < MIN_TIME_SPREAD
 ok(f"малый разброс времени: {short.reason}")
+
+
+print("Скорость чтения входа по ступеням")
+
+# Главное свойство отрезка: постоянные накладные расходы в него не попадают.
+# Лестница с накладными в целую секунду и лестница без них обязаны дать
+# одну и ту же скорость на каждой ступени
+heavy = evaluate_points(ladder(overhead=1.0, tps=2000.0))
+light = evaluate_points(ladder(overhead=0.0, tps=2000.0))
+assert heavy.points[0].segment_tps is None, "у нижней ступени отрезка нет"
+for point in heavy.points[1:]:
+    assert close(point.segment_tps, 2000.0, 1e-6),         f"ступень {point.prompt_tokens}: {point.segment_tps}, ожидалось 2000"
+assert [p.segment_tps for p in heavy.points] == [p.segment_tps for p in light.points],     "накладные расходы обязаны сокращаться на отрезке"
+ok("скорость отрезка не зависит от накладных расходов запроса")
+
+# Та же лестница поточечной формулой N / t: на ней и виден горб, ради которого
+# отрезок и считается разностью. Числа тут не абстрактные — ровно так кривая
+# врала на живом llama.cpp
+pointwise = [p.prompt_tokens / p.ttft for p in heavy.points]
+assert pointwise[0] < pointwise[-1] / 2,     f"поточечная формула обязана дать разброс: {pointwise}"
+ok(f"поточечное N/t на тех же данных даёт {pointwise[0]:.0f}…{pointwise[-1]:.0f} "
+   f"ток/сек вместо ровных 2000")
+
+# Порядок точек в списке произволен: соседей ищем по длине входа, а не по
+# порядку замера
+shuffled = ladder(overhead=0.5, tps=3000.0)
+shuffled = [shuffled[2], shuffled[0], shuffled[3], shuffled[1]]
+fill_segments(shuffled)
+by_tokens = {p.prompt_tokens: p.segment_tps for p in shuffled}
+assert by_tokens[512] is None, "нижняя ступень остаётся без отрезка при любом порядке"
+for tokens in (2048, 8192, 16384):
+    assert close(by_tokens[tokens], 3000.0, 1e-6),         f"ступень {tokens}: {by_tokens[tokens]}, ожидалось 3000"
+ok("соседи по отрезку ищутся по длине входа, а не по порядку в списке")
+
+# Отрезок, который ничего не мерит: время не выросло или длина совпала
+assert segment_tps(512, 1.0, 2048, 0.9) is None, "время не выросло — отрезка нет"
+assert segment_tps(512, 1.0, 512, 1.5) is None, "длина не выросла — отрезка нет"
+assert segment_tps(512, None, 2048, 1.5) is None, "без времени соседа отрезка нет"
+assert close(segment_tps(476, 0.462, 1988, 1.148), 1512 / 0.686, 1e-9),     "формула отрезка — (N₂ − N₁) / (t₂ − t₁)"
+ok("вырожденные отрезки дают None, а не деление на ноль")
+
+# Замер, забракованный по достоверности, всё равно обязан отдать форму кривой:
+# по ней и видно, чем он плох
+scattered_points = [
+    PrefillPoint(target_tokens=n, prompt_tokens=n, ttft=t, samples=[t])
+    for n, t in ((512, 1.0), (2048, 4.0), (8192, 1.5), (16384, 5.0))
+]
+rejected = evaluate_points(scattered_points)
+assert not rejected.reliable, "лестница обязана быть забракована"
+assert any(p.segment_tps for p in rejected.points),     "ступени недостоверного замера обязаны сохранить скорость на отрезках"
+ok("недостоверный замер сохраняет поступенчатую скорость")
 
 
 print("Детерминизм анти-кэш-маркера")

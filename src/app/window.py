@@ -27,6 +27,9 @@ from app.oauth import (
     HTTP_TIMEOUT,
 )
 from app.report_view import ReportView
+from app.capacity_tab import CapacityTab
+from app.router_tab import RouterTab
+from app.run_picker import pick_run
 from app.theme import apply_dark_title_bar
 from app.transport import (
     DEFAULT_SERVICE_URL,
@@ -43,8 +46,10 @@ from core.registry import TESTS, TESTS_BY_ID
 from report.model import build_comparison_report, build_report
 from runner.result import RunResult
 from storage import db, references
+from storage.base_models import guess_base_model, is_confident
 from storage.portal import (
     EXTENDED_METRIC_FIELDS,
+    CAPACITY_PORTAL_FIELDS,
     METRIC_MISSING,
     METRIC_UNRELIABLE,
     ApiDataManager,
@@ -52,6 +57,9 @@ from storage.portal import (
     base_metrics_payload,
     base_metrics_review,
     context_curve_payload,
+    capacity_curve_payload,
+    environment_mismatch_payload,
+    environment_payload,
     extended_metrics_payload,
     prefill_curve_payload,
     portal_id_for,
@@ -80,6 +88,17 @@ class MainWindow(QMainWindow):
         "TTFT, с", "Генерация, ток/сек", "Изменение", "Декод, ток/сек",
         "Сумма, ток/сек", "Заметка",
     ]
+
+    # Куда класть результат при сохранении: новой строкой, поверх той, откуда
+    # он поднят, или поверх выбранной руками
+    SAVE_NEW = "new"
+    SAVE_SAME = "same"
+    SAVE_OVERWRITE = "overwrite"
+
+    # Что делать с прогоном, который уже уехал на портал: обновить его карточку
+    # или завести на портале вторую
+    PORTAL_UPDATE = "update"
+    PORTAL_CREATE = "create"
 
     def __init__(self):
         super().__init__()
@@ -157,6 +176,16 @@ class MainWindow(QMainWindow):
         # Вкладка экспресс-замера: он в общие показатели не входит, поэтому
         # стоит отдельно от результатов прогона, а не под ними
         self.setup_express_tab()
+        self.router_tab = RouterTab(self.settings)
+        self.tab_widget.addTab(self.router_tab, "Decision")
+
+        # Калькулятор подбора оборудования: арифметика над лестницей
+        # параллельности из прогона, своих замеров не делает. Список прогонов
+        # перечитывается при каждом показе вкладки — сохранение в базу идёт
+        # с другой вкладки и о калькуляторе не знает
+        self.capacity_tab = CapacityTab(self)
+        self.tab_widget.addTab(self.capacity_tab, "Подбор")
+        self.tab_widget.currentChanged.connect(self._on_tab_changed)
 
         # Вкладка истории
         self.setup_history_tab()
@@ -406,6 +435,7 @@ class MainWindow(QMainWindow):
         scroll_area.setWidget(params_widget)
 
         self.tab_widget.addTab(scroll_area, "Параметры")
+        self.params_tab = scroll_area
 
         # Поля агента прячем до того, как окно показалось: по умолчанию
         # приложение мерит по сети, как и до появления сервиса
@@ -604,6 +634,11 @@ class MainWindow(QMainWindow):
 
         self.tab_widget.addTab(express_widget, "Экспресс")
 
+    def _on_tab_changed(self, index: int):
+        """Калькулятор перечитывает прогоны, когда его открывают"""
+        if self.tab_widget.widget(index) is self.capacity_tab:
+            self.capacity_tab.refresh_sources()
+
     def setup_history_tab(self):
         """Настройка вкладки истории"""
         history_widget = QWidget()
@@ -699,13 +734,18 @@ class MainWindow(QMainWindow):
         hint.setObjectName("test_hint")
         references_layout.addWidget(hint)
 
-        # Таблицы всех четырёх видов устроены одинаково, поэтому строятся одним
+        # Таблицы всех пяти видов устроены одинаково, поэтому строятся одним
         # методом: раньше здесь лежало три почти дословно повторённых куска
         self.reference_tables: Dict[str, QTableWidget] = {}
         self._reference_group(references_layout, references.KIND_INFERENCE,
                               "Движки инференса", ["ID", "Название", "На портале"])
+        self._reference_group(references_layout, references.KIND_BASE_MODEL,
+                              "Базовые модели",
+                              ["ID", "Название базовой модели", "На портале"])
         self._reference_group(references_layout, references.KIND_MODEL,
-                              "Модели", ["ID", "Название модели", "На портале"])
+                              "Модели (сборки базовых)",
+                              ["ID", "Название модели", "Базовая модель",
+                               "На портале"])
         self._reference_group(references_layout, references.KIND_VERSION,
                               "Версии инференса",
                               ["ID", "Движок", "Версия", "На портале"])
@@ -741,6 +781,7 @@ class MainWindow(QMainWindow):
     # строки в `self.refs`
     REFERENCE_BUCKETS = {
         references.KIND_INFERENCE: 'inference_types',
+        references.KIND_BASE_MODEL: 'base_models',
         references.KIND_MODEL: 'models',
         references.KIND_VERSION: 'inference_versions',
         references.KIND_GPU: 'gpu_models',
@@ -749,13 +790,22 @@ class MainWindow(QMainWindow):
     # Родительный падеж для сообщений: «Удалить модель», «Удалить движок»
     REFERENCE_TITLES = {
         references.KIND_INFERENCE: "движок",
+        references.KIND_BASE_MODEL: "базовую модель",
         references.KIND_MODEL: "модель",
         references.KIND_VERSION: "версию",
         references.KIND_GPU: "карту",
     }
 
-    def _reference_group(self, parent_layout, kind: str, title: str, headers: list):
-        """Одна группа справочника: таблица и кнопки правки под ней"""
+    def _reference_group(self, parent_layout, kind: str, title: str, headers: list,
+                         stretch: Optional[int] = None):
+        """
+        Одна группа справочника: таблица и кнопки правки под ней
+
+        Args:
+            stretch: какую колонку растягивать. По умолчанию предпоследнюю —
+                это название или версия; у моделей колонок больше, и тянуть
+                надо имя сборки, а не базовую модель за ним
+        """
         group = QGroupBox(title)
         layout = QVBoxLayout(group)
 
@@ -763,9 +813,9 @@ class MainWindow(QMainWindow):
         table.setColumnCount(len(headers))
         table.setHorizontalHeaderLabels(headers)
         header = table.horizontalHeader()
+        wide = len(headers) - 2 if stretch is None else stretch
         for index in range(len(headers)):
-            # Растягиваем предпоследнюю колонку — это название или версия
-            mode = (QHeaderView.ResizeMode.Stretch if index == len(headers) - 2
+            mode = (QHeaderView.ResizeMode.Stretch if index == wide
                     else QHeaderView.ResizeMode.ResizeToContents)
             header.setSectionResizeMode(index, mode)
         table.verticalHeader().setVisible(False)
@@ -774,12 +824,18 @@ class MainWindow(QMainWindow):
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         layout.addWidget(table)
 
-        buttons = QHBoxLayout()
-        for caption, handler in (
+        actions = [
             ("Добавить", self.add_reference),
             ("Переименовать", self.rename_reference),
             ("Удалить", self.delete_reference),
-        ):
+        ]
+        # Базовая модель правится только у сборок, и только здесь: заведение
+        # её не спрашивает второй раз, а угадывание пустое поле не исправляет
+        if kind == references.KIND_MODEL:
+            actions.append(("Базовая модель…", self.change_base_model))
+
+        buttons = QHBoxLayout()
+        for caption, handler in actions:
             button = QPushButton(caption)
             button.clicked.connect(lambda _checked, k=kind, h=handler: h(k))
             buttons.addWidget(button)
@@ -1171,8 +1227,130 @@ class MainWindow(QMainWindow):
         if index >= 0:
             self.inference_combo.setCurrentIndex(index)
 
+    def _ask_base_model(self, model_name: str) -> Optional[object]:
+        """
+        Спрашивает, из каких весов собрана эта модель
+
+        «unsloth/Qwen3.6-27B-NVFP4», «nvidia/Qwen3.6-27B-NVFP4» и
+        «g0chu/Qwen3.6-27B-NVFP4-gguf» — одни веса и три записи справочника.
+        Без базовой модели витрина покажет три строки вместо одной, а сравнить
+        кванты между собой будет негде.
+
+        Вопрос задаётся один раз на сборку и прогон не блокирует: замер важнее
+        порядка в справочнике, а неотвеченный вопрос вернётся при выгрузке
+        справочников на портал.
+
+        Returns:
+            Название базовой модели (строкой) или None, если человек отложил
+        """
+        guess = guess_base_model(model_name)
+        confident = is_confident(guess)
+        known = [item['name'] for item in (self.refs.get('base_models') or [])]
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Базовая модель")
+        box.setText(f"Из каких весов собрана «{model_name}»?")
+        box.setInformativeText(
+            "Базовая модель — это сами веса, а запись справочника — их сборка: "
+            "издатель и квантование у одних и тех же весов бывают разными.\n\n"
+            + ("Похоже на «%s»." % guess if confident else
+               "Угадать не вышло: в имени нет размера модели, и «%s» может "
+               "быть как сборкой, так и самими весами." % guess)
+        )
+        accept_btn = box.addButton(
+            (f"Это «{guess}»" if confident else f"Завести «{guess}»"),
+            QMessageBox.ButtonRole.AcceptRole)
+        choose_btn = box.addButton("Выбрать другую…",
+                                   QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Потом", QMessageBox.ButtonRole.RejectRole)
+        # Неуверенное угадывание по умолчанию не принимается: решать человеку
+        box.setDefaultButton(accept_btn if confident else choose_btn)
+
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is accept_btn:
+            return guess
+        if clicked is not choose_btn:
+            return None
+
+        # Список редактируемый: базовой модели может ещё не быть в справочнике
+        items = known or [guess]
+        current = items.index(guess) if guess in items else 0
+        name, ok = QInputDialog.getItem(
+            self, "Базовая модель", f"Базовая модель для «{model_name}»:",
+            items, current, True)
+        if not ok or not str(name).strip():
+            return None
+        return str(name).strip()
+
+    def _ensure_base_model(self, model_entry: Dict) -> bool:
+        """
+        Спрашивает базовую модель у сборки, у которой её нет, и проставляет
+
+        Returns:
+            True, если базовая теперь известна
+        """
+        if model_entry.get('base_model_id'):
+            return True
+
+        chosen = self._ask_base_model(model_entry.get('name') or "")
+        if not chosen:
+            return False
+
+        try:
+            base = references.ensure_base_model(chosen)
+            references.set_base_model(model_entry['id'], base['id'])
+        except Exception as e:  # noqa: BLE001 — замер важнее записи в справочник
+            logger.error("Не удалось связать «%s» с базовой моделью «%s»: %s",
+                         model_entry.get('name'), chosen, e)
+            return False
+
+        self.refs = references.all_references()
+        logger.info("Сборка «%s» отнесена к базовой модели «%s»",
+                    model_entry.get('name'), base['name'])
+        return True
+
+    def change_base_model(self, kind: str = references.KIND_MODEL):
+        """Меняет базовую модель у выбранной сборки — по команде человека"""
+        entry = self._selected_reference(references.KIND_MODEL)
+        if entry is None:
+            return
+
+        known = [item['name'] for item in (self.refs.get('base_models') or [])]
+        current = entry.get('base_model') or guess_base_model(entry.get('name') or "")
+        items = known or ([current] if current else [])
+        if not items:
+            QMessageBox.information(
+                self, "Справочники",
+                "Заведите базовую модель — сборке нужно на что ссылаться")
+            return
+
+        name, ok = QInputDialog.getItem(
+            self, "Базовая модель", f"Базовая модель для «{entry.get('name')}»:",
+            items, items.index(current) if current in items else 0, True)
+        if not ok:
+            return
+
+        try:
+            if str(name).strip():
+                base = references.ensure_base_model(str(name))
+                references.set_base_model(entry['id'], base['id'])
+            else:
+                # Пустая строка снимает связь: сборку могли отнести не к тем
+                # весам, и вернуть её в «не определено» должно быть чем
+                references.set_base_model(entry['id'], None)
+        except (ValueError, KeyError) as e:
+            QMessageBox.warning(self, "Справочники", str(e))
+            return
+
+        self.refs = references.all_references()
+        self.load_references_data()
+        self.status_bar.showMessage(
+            f"Базовая модель для «{entry.get('name')}»: {name or 'не определена'}")
+
     def _ensure_reference(self, kind: str, name: str,
-                          inference_id: Optional[int] = None) -> Optional[int]:
+                          inference_id: Optional[int] = None,
+                          ask_base: bool = False) -> Optional[int]:
         """
         Номер записи справочника в локальной базе, заводя её при первом появлении
 
@@ -1180,6 +1358,12 @@ class MainWindow(QMainWindow):
         поэтому «нет такой записи» — обычное дело, а не ошибка человека.
         Виджеты здесь не трогаются: списки перечитываются одним разом тем,
         кто вызвал, — иначе комбобокс перестраивался бы посреди набора текста.
+
+        Args:
+            ask_base: спросить ли базовую модель у новой сборки. Спрашивают
+                только там, где человек и так у окна: при заведении записи
+                руками и перед запуском прогона. Факты, снятые с движка,
+                вопросов не задают — прерывать ими замер нельзя
         """
         name = (name or "").strip()
         if not name:
@@ -1188,6 +1372,10 @@ class MainWindow(QMainWindow):
         try:
             if kind == references.KIND_MODEL:
                 entry = references.ensure_model(name)
+                if ask_base:
+                    self._ensure_base_model(entry)
+            elif kind == references.KIND_BASE_MODEL:
+                entry = references.ensure_base_model(name)
             elif kind == references.KIND_INFERENCE:
                 entry = references.ensure_inference(name)
             elif kind == references.KIND_GPU:
@@ -1207,6 +1395,18 @@ class MainWindow(QMainWindow):
 
     def start_benchmark(self):
         """Запускает бенчмарк"""
+        # Описание стенда портал требует обязательно, а пустое обнаруживалось
+        # только при отправке — после замера, когда стенд уже не перед глазами.
+        # Проверяем до заведения справочников, чтобы отказ ничего не оставил
+        if not self.description_edit.text().strip():
+            self.tab_widget.setCurrentWidget(self.params_tab)
+            self.description_edit.setFocus()
+            QMessageBox.warning(
+                self, "Описание стенда",
+                "Заполните поле «Описание»: процессор, память, PCIe, драйвер, ОС.\n"
+                "Без него портал не примет результат замера.")
+            return
+
         # Собираем информацию о GPU. Номера справочника здесь не читаем:
         # комбобокс редактируемый, и его `currentData` после ручной правки
         # текста указывает на прежнюю запись. Имена разрешаются ниже
@@ -1244,7 +1444,8 @@ class MainWindow(QMainWindow):
         logger.debug("Движок инференса: «%s» (запись %s)", inference_name, inference_ref_id)
 
         model_name = self.model_combo.currentText().strip()
-        model_ref_id = self._ensure_reference(references.KIND_MODEL, model_name)
+        model_ref_id = self._ensure_reference(references.KIND_MODEL, model_name,
+                                              ask_base=True)
         logger.debug("Модель: «%s» (запись %s)", model_name, model_ref_id)
 
         # Версия инференса — тоже справочник, и напечатанная руками версия
@@ -1476,6 +1677,7 @@ class MainWindow(QMainWindow):
         # Свежий прогон в базе ещё не лежит: сохранение остаётся решением
         # человека, а номер строки появится после него
         self.current_run_pk = None
+        self.capacity_tab.set_current_run(run)
 
         # Обновляем таблицу результатов
         self.show_report()
@@ -1735,37 +1937,170 @@ class MainWindow(QMainWindow):
         self.send_to_api_btn.setEnabled(False)
         self.status_bar.showMessage("Результаты очищены")
 
+    def _ask_save_target(self) -> Optional[str]:
+        """
+        Спрашивает, куда класть результат: новой строкой или поверх прежней
+
+        Замер часто повторяют, чтобы уточнить уже сохранённый: поменяли флаг
+        запуска, пересняли на трезвой машине, добрали пропущенный тест. Тогда
+        нужна не вторая строка рядом, а та же самая с новыми числами — иначе
+        история копится из почти одинаковых прогонов, и среди них уже не найти
+        тот, что уехал на портал.
+
+        Returns:
+            `SAVE_SAME`, `SAVE_NEW`, `SAVE_OVERWRITE` — или None, если человек
+            закрыл вопрос отказом
+        """
+        box = QMessageBox(self)
+        box.setWindowTitle("Сохранение прогона")
+        box.setText("Как сохранить этот замер?")
+
+        lines = [
+            "«Новой строкой» — в истории появится ещё один прогон.",
+            "«Поверх прежнего» — числа выбранной строки заменятся новыми. "
+            "Её номер в базе сохранится, а вместе с ним и связь с порталом: "
+            "отправка после этого обновит там ту же карточку.",
+        ]
+
+        same_btn = None
+        if self.current_run_pk is not None:
+            lines.insert(0, f"Этот прогон уже лежит в базе под номером "
+                            f"{self.current_run_pk}.")
+            same_btn = box.addButton(f"Обновить строку №{self.current_run_pk}",
+                                     QMessageBox.ButtonRole.AcceptRole)
+
+        box.setInformativeText("\n\n".join(lines))
+        new_btn = box.addButton("Новой строкой", QMessageBox.ButtonRole.AcceptRole)
+        overwrite_btn = box.addButton("Поверх прежнего…",
+                                      QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(same_btn or new_btn)
+
+        box.exec()
+        clicked = box.clickedButton()
+        if same_btn is not None and clicked is same_btn:
+            return self.SAVE_SAME
+        if clicked is new_btn:
+            return self.SAVE_NEW
+        if clicked is overwrite_btn:
+            return self.SAVE_OVERWRITE
+        return None
+
+    def _pick_run_to_overwrite(self, history: list) -> Optional[Dict]:
+        """Строка истории, поверх которой ляжет замер, — или None при отказе"""
+        return pick_run(self, history)
+
+    def _confirm_overwrite(self, item: Dict) -> bool:
+        """
+        Переспрашивает перед заменой чужих чисел своими
+
+        Перезапись необратима: прежние метрики строки, её статусы тестов
+        и снятый тогда паспорт железа исчезают. Показываем, что именно
+        заменяется, — по одному номеру строки этого не понять.
+        """
+        portal_id = item.get('portal_id')
+        lines = [
+            f"Прогон №{item.get('id')} от {item.get('saved_at')}:",
+            f"    {item.get('description') or 'без описания'}",
+            f"    {item.get('model') or '?'} · {item.get('inference') or '?'}",
+            "",
+            "Его числа, статусы тестов и паспорт железа заменятся текущим "
+            "замером. Отменить это нельзя.",
+        ]
+        if portal_id:
+            lines += [
+                "",
+                f"Строка уже на портале под номером {portal_id}. Номер "
+                "сохранится: следующая отправка обновит там ту же карточку, "
+                "а не заведёт вторую.",
+            ]
+        lines += ["", "Перезаписать?"]
+
+        reply = QMessageBox.question(self, "Перезапись прогона", "\n".join(lines))
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _after_save(self, run_pk: int):
+        """
+        Подтягивает в текущий конфиг то, что о строке знает база
+
+        Ради `portal_id` прежде всего: перезаписанная строка могла уже уехать
+        на портал, и отправка обязана увидеть её номер — иначе вместо
+        обновления карточки на портале появится вторая.
+        """
+        self.current_run_pk = run_pk
+        stored = db.config_of(run_pk)
+        if self.current_config is not None:
+            self.current_config['portal_id'] = stored.get('portal_id')
+            self.current_config['portal_sent_at'] = stored.get('portal_sent_at')
+        self.load_history()
+
     def save_results_to_db(self):
-        """Сохраняет прогон в локальную базу"""
+        """Сохраняет прогон в локальную базу — новой строкой или поверх прежней"""
         if not self.current_results or not self.current_config:
             QMessageBox.information(self, "Информация", "Нет результатов для сохранения")
             return
 
-        if self.current_run_pk is not None:
-            QMessageBox.information(
-                self, "Сохранение",
-                "Этот прогон уже лежит в базе. Повторное сохранение завело бы "
-                "вторую строку с теми же числами — если нужна копия, запустите "
-                "замер заново."
-            )
+        history = db.list_runs()
+        # Вопрос задаётся, только когда есть из чего выбирать: в пустой базе
+        # перезаписывать нечего, и спрашивать не о чем
+        target = self._ask_save_target() if history else self.SAVE_NEW
+        if target is None:
+            self.status_bar.showMessage("Сохранение отменено")
             return
+
+        run_pk = self.current_run_pk if target == self.SAVE_SAME else None
+        if target == self.SAVE_OVERWRITE:
+            item = self._pick_run_to_overwrite(history)
+            if not item or not item.get('id'):
+                self.status_bar.showMessage("Сохранение отменено")
+                return
+            if not self._confirm_overwrite(item):
+                self.status_bar.showMessage("Перезапись отменена")
+                return
+            run_pk = int(item['id'])
 
         try:
             # Незапущенный тест остаётся пустым, а не нулём: ноль читался бы
             # как «померили и получилось ноль»
-            self.current_run_pk = db.save_run(
-                RunConfig.from_dict(self.current_config), self.current_results,
-                self.current_run,
-            )
+            config = RunConfig.from_dict(self.current_config)
 
-            self.status_bar.showMessage(f"Прогон сохранён в базу под номером {self.current_run_pk}")
-            QMessageBox.information(
-                self, "Сохранение",
-                f"Прогон сохранён в базу под номером {self.current_run_pk}:\n{db.DB_FILE}"
-            )
+            # Один замер — одна строка: идентификатор прогона в базе уникален.
+            # Спросить об этом надо до записи, иначе человек получил бы вместо
+            # объяснения ошибку уникальности из SQLite
+            twin = db.run_pk_by_run_id(config.run_id or "")
+            if twin and twin != run_pk:
+                where = (f"Этот замер уже лежит в базе строкой №{twin}."
+                         if run_pk is None else
+                         f"Этот замер уже лежит в базе строкой №{twin}, "
+                         f"а положить его просят поверх №{run_pk}.")
+                QMessageBox.information(
+                    self, "Сохранение",
+                    f"{where} Второй строкой он лечь не может: у прогона один "
+                    "идентификатор.\n\nЧтобы обновить числа той строки, "
+                    f"сохраните ещё раз и выберите «Обновить строку №{twin}» "
+                    "или «Поверх прежнего»."
+                )
+                self.status_bar.showMessage(f"Замер уже сохранён строкой №{twin}")
+                return
 
-            # Обновляем историю
-            self.load_history()
+            if run_pk is None:
+                run_pk = db.save_run(config, self.current_results, self.current_run)
+                message = f"Прогон сохранён в базу под номером {run_pk}"
+            else:
+                db.update_run(run_pk, config, self.current_results, self.current_run)
+                message = f"Прогон №{run_pk} перезаписан новым замером"
+
+            self._after_save(run_pk)
+
+            portal_id = (self.current_config or {}).get('portal_id')
+            note = ""
+            if portal_id:
+                note = (f"\n\nНа портале эта строка лежит под номером {portal_id}. "
+                        "Отправка обновит её, а не заведёт вторую.")
+
+            self.status_bar.showMessage(message)
+            QMessageBox.information(self, "Сохранение",
+                                    f"{message}:\n{db.DB_FILE}{note}")
 
         except Exception as e:
             logger.error("Ошибка сохранения прогона в базу: %s", e)
@@ -1885,26 +2220,25 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Ошибка", "Нет результатов для отправки")
             return
 
+        # Описание стенда портал требует обязательно и на пустое отвечает
+        # 400 — а в окне это читалось как «API не вернул ID». Спрашиваем
+        # до входа и до заведения справочников, чтобы не ходить в сеть зря
+        if not self._ensure_description():
+            return
+
         # Портал закрыл создание записей от анонимов: без входа запрос всё
         # равно вернётся отказом, только объяснением это не будет
         if not self.require_authorization("Отправка результатов на портал"):
             return
 
-        # Прогон, уже уехавший на портал, отправляется второй раз только
-        # осознанно: обновлять записи портал не умеет — у его API есть лишь
-        # список и создание, эндпоинта отдельной записи нет вовсе. Значит
-        # повторная отправка не исправит строку, а заведёт вторую
+        # Прогон, уже уехавший на портал, второй раз отправляется только
+        # осознанно: по умолчанию его карточка там обновляется, а не заводится
+        # вторая с теми же числами
         sent_id = (self.current_config or {}).get('portal_id')
+        mode = self.PORTAL_CREATE
         if sent_id:
-            sent_at = (self.current_config or {}).get('portal_sent_at') or ""
-            reply = QMessageBox.question(
-                self, "Прогон уже отправлен",
-                f"Этот прогон уже отправлен на портал под номером {sent_id}"
-                + (f" — {sent_at}" if sent_at else "") + ".\n\n"
-                "Обновить существующую запись портал не умеет: отправка создаст "
-                "на нём вторую строку с теми же числами.\n\nОтправить всё равно?"
-            )
-            if reply != QMessageBox.StandardButton.Yes:
+            mode = self._ask_portal_target(sent_id)
+            if mode is None:
                 self.status_bar.showMessage("Отправка отменена: прогон уже на портале")
                 return
 
@@ -1992,55 +2326,47 @@ class MainWindow(QMainWindow):
             for field, curve in (
                 ("context_curve", context_curve_payload(self.current_run)),
                 ("prefill_curve", prefill_curve_payload(self.current_run)),
+                ("capacity_curve", capacity_curve_payload(self.current_run)),
             ):
                 if curve:
                     payload[field] = curve
 
+            # Снимок стенда: плата, процессор, память, карты с шириной линка
+            # PCIe и телеметрией до и после нагрузки. Портал показывает его
+            # разобранным; без него карточка прогона знает о железе только
+            # строку описания, набранную здесь же руками
+            for field, value in (
+                ("environment", environment_payload(self.current_run)),
+                ("environment_mismatch", environment_mismatch_payload(self.current_run)),
+            ):
+                if value:
+                    payload[field] = value
+
             logger.debug("Отправка результатов: %s", payload)
 
-            # Отправляем результаты. Нужен именно номер: портал отвечает всей
-            # созданной записью, и раньше словарь уезжал дальше как номер —
-            # в окно вместо цифры и в базу, где ронял пометку об отправке
-            created_id = self.api_manager.create_id("results/", payload)
-
-            if not created_id and any(f in payload for f in EXTENDED_METRIC_FIELDS):
-                # Портал ещё не знает про метрики латентности — отправляем прежний набор.
-                # Вместе с ними отваливаются пометки методики и режима замера,
-                # и строка на портале станет неотличима от посчитанной по старой
-                # формуле. Это надо видеть сразу, а не узнавать потом по графику
-                logger.warning(
-                    "Портал не принял расширенный payload. Повторная отправка без "
-                    "новых метрик: на портале строка окажется без пометок "
-                    "«версия методики %s» и «режим замера %s» и будет "
-                    "несопоставима с новыми",
-                    payload.get('methodology_version'), payload.get('measure_mode'),
-                )
-                self.status_bar.showMessage(
-                    "Портал не принял новые метрики, отправляю базовые — "
-                    "строка уйдёт без пометки методики"
-                )
-                self.update_log(
-                    "Внимание: портал не принял расширенные поля. Строка уйдёт "
-                    "без версии методики и режима замера — на портале её нельзя "
-                    "будет отличить от посчитанной по старой формуле."
-                )
-                payload = {k: v for k, v in payload.items() if k not in EXTENDED_METRIC_FIELDS}
-                created_id = self.api_manager.create_id("results/", payload)
-
-            if created_id:
-                logger.info("Результаты успешно отправлены с ID: %s", created_id)
-                self.current_config['portal_id'] = created_id
-                note = self._remember_portal_id(created_id, payload)
-                self.status_bar.showMessage(
-                    f"Результаты отправлены на портал под номером {created_id}"
-                )
-                QMessageBox.information(
-                    self, "Успех",
-                    f"Результаты отправлены на портал под номером {created_id}." + note
-                )
+            # Нужен именно номер: портал отвечает всей записью, и раньше
+            # словарь уезжал дальше как номер — в окно вместо цифры и в базу,
+            # где ронял пометку об отправке
+            if mode == self.PORTAL_UPDATE:
+                result_id, payload = self._portal_update(int(sent_id), payload)
+                done = f"Карточка №{result_id} на портале обновлена"
             else:
-                raise Exception("API не вернул ID созданной записи")
+                result_id, payload = self._portal_create(payload)
+                done = f"Результаты отправлены на портал под номером {result_id}"
 
+            logger.info("%s", done)
+            self.current_config['portal_id'] = result_id
+            note = self._remember_portal_id(result_id, payload)
+            self.status_bar.showMessage(done)
+            QMessageBox.information(self, "Успех", done + "." + note)
+
+        except PortalError as e:
+            # Портал объяснил, почему не даёт править запись. Пересказывать это
+            # как «не удалось отправить» нельзя: отправка-то как раз возможна,
+            # невозможно именно обновление
+            logger.error("Портал отказал в обновлении записи: %s", e)
+            self.status_bar.showMessage(f"Обновление не прошло: {e}")
+            QMessageBox.critical(self, "Портал", str(e))
         except Exception as e:
             logger.error("Ошибка отправки результатов: %s", e)
             import traceback
@@ -2050,6 +2376,172 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка", f"Не удалось отправить результаты в API:\n{str(e)}")
         finally:
             self.send_to_api_btn.setEnabled(True)
+
+    def _ensure_description(self) -> bool:
+        """
+        Добивается непустого описания стенда перед отправкой на портал
+
+        Поле на портале обязательное, а набирают его до замера и легко
+        оставляют пустым. Подсказкой идёт текст с «Параметров» — обычно стенд
+        тот же. Введённое сохраняется в строку истории, чтобы повторная
+        отправка не спрашивала снова.
+
+        Returns:
+            True — описание есть; False — человек отказался его вводить
+        """
+        if (self.current_config.get('description') or "").strip():
+            return True
+
+        text, ok = QInputDialog.getText(
+            self, "Описание стенда",
+            "Портал не принимает результат без описания стенда.\n"
+            "Опишите машину: процессор, память, PCIe, драйвер, ОС.",
+            QLineEdit.EchoMode.Normal, self.description_edit.text().strip(),
+        )
+        text = (text or "").strip()
+        if not ok or not text:
+            self.status_bar.showMessage("Отправка отменена: нет описания стенда")
+            return False
+
+        self.current_config['description'] = text
+        if self.current_run_pk is not None:
+            try:
+                db.set_description(self.current_run_pk, text)
+            except Exception as e:  # noqa: BLE001 — база не повод не отправить
+                logger.error("Не удалось сохранить описание прогона %s: %s",
+                             self.current_run_pk, e)
+        return True
+
+    def _ask_portal_target(self, portal_id: int) -> Optional[str]:
+        """
+        Спрашивает, обновлять ли карточку на портале или заводить вторую
+
+        Обновление — обычный случай: прогон перезамерили и хотят, чтобы
+        на сайте лежали новые числа под тем же адресом. Вторая строка нужна
+        редко (например, тот же стенд, но другие флаги запуска, и обе строки
+        должны стоять рядом), поэтому она не по умолчанию, и в тексте сказано,
+        чем она обернётся.
+
+        Returns:
+            `PORTAL_UPDATE`, `PORTAL_CREATE` — или None при отказе
+        """
+        sent_at = (self.current_config or {}).get('portal_sent_at') or ""
+        lines = [
+            f"Этот прогон уже на портале под номером {portal_id}"
+            + (f" — отправлен {sent_at}" if sent_at else "") + ".",
+            "",
+            "«Обновить» — карточка №%s получит текущие числа, адрес её "
+            "не изменится." % portal_id,
+            "«Отправить второй» — на портале появится ещё одна строка "
+            "с теми же справочниками. Удалять записи портал не умеет: "
+            "лишняя останется там навсегда.",
+        ]
+
+        # Перезапись после отправки — самая частая причина обновления, и она
+        # видна по датам: строку сохранили позже, чем отправляли
+        if self._changed_since_send():
+            lines.insert(1, "Строка перезаписана после отправки — на портале "
+                            "лежат прежние числа.")
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Прогон уже на портале")
+        box.setText("Что сделать с записью на портале?")
+        box.setInformativeText("\n".join(lines))
+        update_btn = box.addButton(f"Обновить №{portal_id}",
+                                   QMessageBox.ButtonRole.AcceptRole)
+        create_btn = box.addButton("Отправить второй",
+                                   QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(update_btn)
+
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is update_btn:
+            return self.PORTAL_UPDATE
+        if clicked is create_btn:
+            return self.PORTAL_CREATE
+        return None
+
+    def _changed_since_send(self) -> bool:
+        """
+        Перезаписывали ли строку после того, как она уехала на портал
+
+        Считается по датам, а не по хэшу отправленного: хэш известен только
+        от собранного payload, а payload собирается уже после этого вопроса —
+        для него нужны номера справочников, то есть поход в сеть. Обе даты
+        пишутся в одном формате, поэтому сравниваются как строки.
+        """
+        if self.current_run_pk is None:
+            return False
+        try:
+            run = db.run_details(self.current_run_pk).get('run') or {}
+        except Exception as e:  # noqa: BLE001 — база не повод не задать вопрос
+            logger.error("Не удалось прочитать даты прогона %s: %s",
+                         self.current_run_pk, e)
+            return False
+
+        saved_at = str(run.get('saved_at') or "")
+        sent_at = str(run.get('portal_sent_at') or "")
+        return bool(saved_at and sent_at and saved_at > sent_at)
+
+    def _send_with_fallback(self, send, payload: Dict) -> tuple:
+        """
+        Шлёт payload, а на отказ по телу повторяет его без новых полей
+
+        Портал старой версии не знает метрик латентности и отвечает на них
+        отказом. Вместе с ними отваливаются пометки методики и режима замера,
+        и строка на портале становится неотличима от посчитанной по старой
+        формуле, — это надо видеть сразу, а не узнавать потом по графику.
+
+        Returns:
+            номер записи (или None) и тот payload, который портал в итоге принял
+        """
+        result_id = send(payload)
+        if result_id or not any(f in payload for f in EXTENDED_METRIC_FIELDS):
+            return result_id, payload
+
+        logger.warning(
+            "Портал не принял расширенный payload. Повтор без новых метрик: "
+            "на портале строка окажется без пометок «версия методики %s» "
+            "и «режим замера %s» и будет несопоставима с новыми",
+            payload.get('methodology_version'), payload.get('measure_mode'),
+        )
+        self.status_bar.showMessage(
+            "Портал не принял новые метрики, отправляю базовые — "
+            "строка уйдёт без пометки методики"
+        )
+        self.update_log(
+            "Внимание: портал не принял расширенные поля. Строка уйдёт "
+            "без версии методики и режима замера — на портале её нельзя "
+            "будет отличить от посчитанной по старой формуле."
+        )
+        payload = {k: v for k, v in payload.items() if k not in EXTENDED_METRIC_FIELDS}
+        return send(payload), payload
+
+    def _portal_create(self, payload: Dict) -> tuple:
+        """Заводит на портале новую запись; возвращает её номер и payload"""
+        result_id, payload = self._send_with_fallback(
+            lambda body: self.api_manager.create_id("results/", body), payload)
+        if not result_id:
+            raise Exception("API не вернул ID созданной записи")
+        return result_id, payload
+
+    def _portal_update(self, portal_id: int, payload: Dict) -> tuple:
+        """
+        Обновляет уже созданную запись портала
+
+        Номер записи не меняется — в этом весь смысл: ссылки на карточку
+        прогона, разошедшиеся по чатам и статьям, продолжают работать.
+        """
+        # PATCH сохраняет поля, которых нет в теле. При замене прогона без
+        # лестницы старая кривая и её сводка иначе продолжат участвовать в подборе.
+        payload = {**dict.fromkeys(CAPACITY_PORTAL_FIELDS), **payload}
+        result_id, payload = self._send_with_fallback(
+            lambda body: self.api_manager.update_id("results/", portal_id, body),
+            payload)
+        if not result_id:
+            raise Exception("Портал не принял обновление записи")
+        return result_id, payload
 
     def _remember_portal_id(self, portal_id: int, payload: Dict) -> str:
         """
@@ -2405,14 +2897,23 @@ class MainWindow(QMainWindow):
                     values.append(entry.get('version') or "")
                 else:
                     values.append(entry.get('name') or "")
+                # Сборка без базовой модели — не поломка, но и не норма: на
+                # витрине она встанет отдельной строкой вместо того, чтобы
+                # сойтись с остальными сборками тех же весов
+                base_column = None
+                if kind == references.KIND_MODEL:
+                    base_column = len(values)
+                    values.append(entry.get('base_model') or "—")
                 portal_id = entry.get('portal_id')
                 values.append(str(portal_id) if portal_id else "—")
 
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
-                    # Запись, не доехавшую до портала, гасим: по этой колонке
-                    # человек решает, надо ли жать «Выгрузить на портал»
-                    if column == len(values) - 1 and not portal_id:
+                    # Незаполненное гасим: и номер портала, и базовую модель
+                    # человек читает одинаково — «сюда ещё надо вернуться»
+                    unfilled = (column == len(values) - 1 and not portal_id) or (
+                        column == base_column and not entry.get('base_model'))
+                    if unfilled:
                         item.setForeground(QColor(COLOR_MUTED))
                     table.setItem(row, column, item)
 
@@ -2457,6 +2958,8 @@ class MainWindow(QMainWindow):
         else:
             prompts = {
                 references.KIND_INFERENCE: "Название движка (например, llama.cpp):",
+                references.KIND_BASE_MODEL: "Название базовой модели "
+                                            "(например, Qwen3-32B):",
                 references.KIND_MODEL: "Название модели:",
                 references.KIND_GPU: "Название карты (например, RTX 4090):",
             }
@@ -2467,7 +2970,8 @@ class MainWindow(QMainWindow):
         if not ok or not name.strip():
             return
 
-        local_id = self._ensure_reference(kind, name, inference_id=inference_id)
+        local_id = self._ensure_reference(kind, name, inference_id=inference_id,
+                                          ask_base=True)
         if not local_id:
             QMessageBox.warning(self, "Справочники", "Запись не удалось завести")
             return
@@ -2571,6 +3075,14 @@ class MainWindow(QMainWindow):
                 self, "Портал", "Все записи справочников уже есть на портале"
             )
             return
+
+        # Последний момент, когда базовую модель ещё можно проставить: портал
+        # не умеет править записи справочника, и сборка, уехавшая туда без
+        # базовой, останется отдельной строкой витрины до следующей выгрузки
+        for entry in list(pending.get('models') or []):
+            if not entry.get('base_model_id'):
+                self._ensure_base_model(entry)
+        pending = references.pending()
 
         reply = QMessageBox.question(
             self, "Выгрузка справочников",
@@ -3347,5 +3859,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """Обработка события закрытия окна"""
+        if self.router_tab.worker and self.router_tab.worker.isRunning():
+            self.router_tab.stop_test()
+            self.router_tab.worker.finished.connect(self.close)
+            event.ignore()
+            return
+        self.router_tab.save_settings()
         self.save_settings()
         event.accept()

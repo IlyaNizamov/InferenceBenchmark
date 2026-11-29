@@ -947,8 +947,11 @@ class SweepRunner:
         if environment.engine_kind:
             run_config.inference = environment.engine_kind
         row.environment = environment.to_dict()
+        process = self.controller.process
+        if process and environment.engine_kind in ("", "llama.cpp"):
+            self.controller.log.placement(process.log_index_at_start).enrich(row.environment)
 
-        result, error = run_benchmark_safe(run_config, job.report, environment.to_dict())
+        result, error = run_benchmark_safe(run_config, job.report, row.environment)
         if result is None:
             row.status = STATUS_FAILED
             row.error = error

@@ -75,6 +75,25 @@ configs:
     title: «Раскладка по тензорам, ubatch 1024»
     args: ["--split-mode", "tensor", "--ubatch-size", "1024"]
 
+  - id: layer-ub512-mtp-kv-q8
+    title: «MTP, кэш K и V в q8_0»
+    args: ["--split-mode", "layer", "--batch-size", "2048", "--ubatch-size", "512",
+           "--spec-draft-n-max", "4", "--spec-type", "draft-mtp",
+           "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
+
   - id: tensor-split-3-1
     title: «Раскладка по тензорам в пропорции 3:1»
     args: ["--split-mode", "tensor", "--tensor-split", "3,1"]
+
+  # Для MoE перебирать имеет смысл не раскладку по картам, а границу между
+  # картой и ОЗУ: `--n-cpu-moe N` оставляет в памяти хоста эксперты первых
+  # N слоёв. Число слоёв на GPU при этом не меняется вовсе — все они
+  # числятся выгруженными, — а меняется доля весов на картах, и увидеть её
+  # можно только в логе загрузки: `GET /engine/placement`
+  - id: moe-cpu-12
+    title: «Эксперты 12 слоёв в ОЗУ»
+    args: ["--n-cpu-moe", "12"]
+
+  - id: moe-cpu-24
+    title: «Эксперты 24 слоёв в ОЗУ»
+    args: ["--n-cpu-moe", "24"]
